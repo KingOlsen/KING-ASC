@@ -1579,6 +1579,16 @@ export default function App() {
               onSignOutCloud={handleSignOutCloud}
               onSyncNow={() => void pushStateToCloud()}
               onGenerateNow={() => runGenerateTimetable()}
+              onApplyAscItems={(items) => {
+                const synced = syncScheduledItemsWithInputs(
+                  items,
+                  lessonCards,
+                  classes,
+                  tahapConfigs
+                );
+                setScheduledItems(synced);
+                setLastGeneratedAt(formatCurrentDateTime(new Date()));
+              }}
               onAutoFixOverlaps={handleAutoFixOverlaps}
               onResetDefaults={handleResetDefaults}
               onSelectTeacher={handleSelectTeacherTimetable}

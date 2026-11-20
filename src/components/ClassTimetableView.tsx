@@ -724,122 +724,145 @@ export const ClassTimetableView: React.FC<ClassTimetableViewProps> = ({
               </div>
             </div>
 
-            {/* Statistics Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left">
-                <thead>
-                  <tr className="bg-slate-50/90 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    <th className="py-2.5 px-4 w-12 text-center border-r border-slate-200 dark:border-slate-800">
-                      Bil
-                    </th>
-                    <th className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                      Subjek Terlibat (Kod &amp; Nama Penuh)
-                    </th>
-                    <th className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                      Nama Guru Mengajar
-                    </th>
-                    <th className="py-2.5 px-4 w-40 text-right">
-                      Jumlah Waktu
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                  {subjectStats.map((row, idx) => {
-                    const style =
-                      colorMode === 'moden'
-                        ? SUBJECT_COLOR_STYLES[row.color]
-                        : SUBJECT_COLOR_STYLES.slate;
+            {/* Statistics 2-Column Equal Grid */}
+            {(() => {
+              const midIndex = Math.ceil(subjectStats.length / 2);
+              const columns = [
+                { rows: subjectStats.slice(0, midIndex), startIdx: 0 },
+                { rows: subjectStats.slice(midIndex), startIdx: midIndex },
+              ];
 
-                    return (
-                      <tr
-                        key={row.subjectId}
-                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <td className="py-2.5 px-4 text-center font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200 dark:border-slate-800 tabular-nums">
-                          {idx + 1}
-                        </td>
-
-                        <td className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-extrabold tracking-tight ${style.bg} ${style.border} ${style.codeText}`}
-                            >
-                              {row.shortName}
-                            </span>
-                            <span className="font-bold text-slate-900 dark:text-white">
-                              {row.fullName}
-                            </span>
-                            {row.joinedLabels.map((lbl) => (
-                              <span
-                                key={lbl}
-                                className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300"
-                              >
-                                Gabung: {lbl}
-                              </span>
-                            ))}
-                            {row.parallelGroups.length > 0 && (
-                              <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                                Selari
-                              </span>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                          {row.teacherIds.length > 0 ? (
-                            <div className="flex flex-col gap-1">
-                              {row.teacherIds.map((tid) => {
-                                const t = teacherMap.get(tid);
-                                return (
-                                  <div
-                                    key={tid}
-                                    className="flex flex-wrap items-center gap-1.5"
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => onSelectTeacher(tid)}
-                                      className="font-bold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 hover:underline inline-flex items-center gap-1 cursor-pointer text-left"
-                                    >
-                                      <span>{t?.fullName || tid}</span>
-                                      <span className="text-[11px] font-extrabold text-rose-600 dark:text-rose-400">
-                                        ({t?.shortName || tid})
-                                      </span>
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <span className="text-slate-400 dark:text-slate-500 italic">
-                              Semua Guru / Perhimpunan Rasmi
-                            </span>
-                          )}
-                        </td>
-
-                        <td className="py-2.5 px-4 text-right font-mono font-extrabold text-slate-900 dark:text-white tabular-nums">
-                          {row.totalPeriods} Waktu
-                        </td>
+              const renderStatTable = (
+                rows: SubjectStatRow[],
+                startIdx: number
+              ) => (
+                <div className="overflow-x-auto min-w-0">
+                  <table className="w-full border-collapse text-left">
+                    <thead>
+                      <tr className="bg-slate-50/90 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        <th className="py-2.5 px-3 w-11 text-center border-r border-slate-200 dark:border-slate-800">
+                          Bil
+                        </th>
+                        <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                          Subjek Terlibat (Kod &amp; Nama Penuh)
+                        </th>
+                        <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                          Nama Guru Mengajar
+                        </th>
+                        <th className="py-2.5 px-3 w-28 text-right">
+                          Jumlah Waktu
+                        </th>
                       </tr>
-                    );
-                  })}
-                </tbody>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                      {rows.map((row, idx) => {
+                        const style =
+                          colorMode === 'moden'
+                            ? SUBJECT_COLOR_STYLES[row.color]
+                            : SUBJECT_COLOR_STYLES.slate;
 
-                <tfoot>
-                  <tr className="bg-slate-50/90 dark:bg-slate-800/70 border-t-2 border-slate-200 dark:border-slate-700 text-xs font-extrabold text-slate-900 dark:text-white">
-                    <td
-                      colSpan={3}
-                      className="py-3 px-4 text-right uppercase tracking-wide border-r border-slate-200 dark:border-slate-800"
-                    >
+                        return (
+                          <tr
+                            key={row.subjectId}
+                            className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                          >
+                            <td className="py-2.5 px-3 text-center font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200 dark:border-slate-800 tabular-nums">
+                              {startIdx + idx + 1}
+                            </td>
+
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-extrabold tracking-tight ${style.bg} ${style.border} ${style.codeText}`}
+                                >
+                                  {row.shortName}
+                                </span>
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                  {row.fullName}
+                                </span>
+                                {row.joinedLabels.map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300"
+                                  >
+                                    Gabung: {lbl}
+                                  </span>
+                                ))}
+                                {row.parallelGroups.length > 0 && (
+                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                                    Selari
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                              {row.teacherIds.length > 0 ? (
+                                <div className="flex flex-col gap-1">
+                                  {row.teacherIds.map((tid) => {
+                                    const t = teacherMap.get(tid);
+                                    return (
+                                      <div
+                                        key={tid}
+                                        className="flex flex-wrap items-center gap-1"
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => onSelectTeacher(tid)}
+                                          className="font-bold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 hover:underline inline-flex items-center gap-1 cursor-pointer text-left"
+                                        >
+                                          <span>{t?.fullName || tid}</span>
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400 dark:text-slate-500 italic">
+                                  Semua Guru / Perhimpunan Rasmi
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-2.5 px-3 text-right font-mono font-extrabold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                              {row.totalPeriods} Waktu
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+
+              return (
+                <div>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+                    {columns.map((col, colIdx) => (
+                      <div key={colIdx} className="min-w-0 flex flex-col justify-between bg-white dark:bg-slate-900">
+                        {col.rows.length > 0 ? (
+                          renderStatTable(col.rows, col.startIdx)
+                        ) : (
+                          <div className="p-6 text-center text-xs text-slate-400 dark:text-slate-500 italic">
+                            —
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="bg-slate-50/90 dark:bg-slate-800/70 border-t-2 border-slate-200 dark:border-slate-700 py-3 px-4 flex flex-wrap items-center justify-end gap-4 text-xs font-extrabold text-slate-900 dark:text-white">
+                    <span className="uppercase tracking-wide">
                       Jumlah Waktu Keseluruhan Seminggu (Slot Jadual Kelas{' '}
                       {schoolClass.shortName})
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-sm text-rose-600 dark:text-rose-400 tabular-nums">
+                    </span>
+                    <span className="font-mono text-sm text-rose-600 dark:text-rose-400 tabular-nums">
                       {totalWeeklyPeriods} Waktu
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         );
       })()}

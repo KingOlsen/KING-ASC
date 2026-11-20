@@ -716,157 +716,181 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({
               </div>
             </div>
 
-            {/* Statistics Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left">
-                <thead>
-                  <tr className="bg-slate-50/90 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    <th className="py-2.5 px-4 w-12 text-center border-r border-slate-200 dark:border-slate-800">
-                      Bil
-                    </th>
-                    <th className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                      Subjek Terlibat (Kod &amp; Nama Penuh)
-                    </th>
-                    <th className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                      Nama Kelas Mengajar
-                    </th>
-                    <th className="py-2.5 px-4 w-40 text-right">
-                      Jumlah Waktu
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                  {subjectStats.length > 0 ? (
-                    subjectStats.map((row, idx) => {
-                      const style = SUBJECT_COLOR_STYLES[row.color];
-                      const classEntries = Array.from(row.classGroups.values());
+            {/* Statistics 2-Column Equal Grid */}
+            {(() => {
+              const midIndex = Math.ceil(subjectStats.length / 2);
+              const columns = [
+                { rows: subjectStats.slice(0, midIndex), startIdx: 0 },
+                { rows: subjectStats.slice(midIndex), startIdx: midIndex },
+              ];
 
-                      return (
-                        <tr
-                          key={row.subjectId}
-                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
-                        >
-                          <td className="py-2.5 px-4 text-center font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200 dark:border-slate-800 tabular-nums">
-                            {idx + 1}
-                          </td>
+              const renderStatTable = (
+                rows: TeacherSubjectStatRow[],
+                startIdx: number
+              ) => (
+                <div className="overflow-x-auto min-w-0">
+                  <table className="w-full border-collapse text-left">
+                    <thead>
+                      <tr className="bg-slate-50/90 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        <th className="py-2.5 px-3 w-11 text-center border-r border-slate-200 dark:border-slate-800">
+                          Bil
+                        </th>
+                        <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                          Subjek Terlibat (Kod &amp; Nama Penuh)
+                        </th>
+                        <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                          Nama Kelas Mengajar
+                        </th>
+                        <th className="py-2.5 px-3 w-28 text-right">
+                          Jumlah Waktu
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                      {rows.map((row, idx) => {
+                        const style = SUBJECT_COLOR_STYLES[row.color];
+                        const classEntries = Array.from(row.classGroups.values());
 
-                          <td className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-extrabold tracking-tight ${style.bg} ${style.border} ${style.codeText}`}
-                              >
-                                {row.shortName}
-                              </span>
-                              <span className="font-bold text-slate-900 dark:text-white">
-                                {row.fullName}
-                              </span>
-                              {row.hasJoined && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300">
-                                  Gabung Kelas
+                        return (
+                          <tr
+                            key={row.subjectId}
+                            className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                          >
+                            <td className="py-2.5 px-3 text-center font-mono text-slate-400 dark:text-slate-500 border-r border-slate-200 dark:border-slate-800 tabular-nums">
+                              {startIdx + idx + 1}
+                            </td>
+
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-extrabold tracking-tight ${style.bg} ${style.border} ${style.codeText}`}
+                                >
+                                  {row.shortName}
                                 </span>
-                              )}
-                              {row.parallelGroups.length > 0 && (
-                                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                                  Selari
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                  {row.fullName}
                                 </span>
-                              )}
-                            </div>
-                          </td>
+                                {row.hasJoined && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300">
+                                    Gabung Kelas
+                                  </span>
+                                )}
+                                {row.parallelGroups.length > 0 && (
+                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                                    Selari
+                                  </span>
+                                )}
+                              </div>
+                            </td>
 
-                          <td className="py-2.5 px-4 border-r border-slate-200 dark:border-slate-800">
-                            <div className="flex flex-wrap items-center gap-2">
-                              {classEntries.map((group) => {
-                                if (group.classIds.length === 1) {
-                                  const clsId = group.classIds[0];
-                                  const cls = classMap.get(clsId);
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {classEntries.map((group) => {
+                                  if (group.classIds.length === 1) {
+                                    const clsId = group.classIds[0];
+                                    const cls = classMap.get(clsId);
+                                    return (
+                                      <button
+                                        key={group.key}
+                                        type="button"
+                                        onClick={() => onSelectClass(clsId)}
+                                        className="px-2 py-0.5 rounded-md bg-slate-100/80 dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <span>{cls?.name || clsId}</span>
+                                        <span className="text-[11px] font-extrabold text-rose-600 dark:text-rose-400">
+                                          ({cls?.shortName || clsId})
+                                        </span>
+                                        <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                          · {group.periods}w
+                                        </span>
+                                      </button>
+                                    );
+                                  }
+
                                   return (
-                                    <button
+                                    <div
                                       key={group.key}
-                                      type="button"
-                                      onClick={() => onSelectClass(clsId)}
-                                      className="px-2.5 py-1 rounded-md bg-slate-100/80 dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                                      className="px-2 py-0.5 rounded-md bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 inline-flex flex-wrap items-center gap-1"
                                     >
-                                      <span>{cls?.name || clsId}</span>
-                                      <span className="text-[11px] font-extrabold text-rose-600 dark:text-rose-400">
-                                        ({cls?.shortName || clsId})
+                                      {group.classIds.map((clsId, cIdx) => {
+                                        const cls = classMap.get(clsId);
+                                        return (
+                                          <React.Fragment key={clsId}>
+                                            {cIdx > 0 && (
+                                              <span className="text-[11px] font-bold text-indigo-500">
+                                                +
+                                              </span>
+                                            )}
+                                            <button
+                                              type="button"
+                                              onClick={() => onSelectClass(clsId)}
+                                              className="font-bold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 hover:underline cursor-pointer"
+                                            >
+                                              {cls?.name || clsId}{' '}
+                                              <span className="text-[11px] font-extrabold text-indigo-700 dark:text-indigo-300">
+                                                ({cls?.shortName || clsId})
+                                              </span>
+                                            </button>
+                                          </React.Fragment>
+                                        );
+                                      })}
+                                      <span className="text-[11px] font-mono font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                                        · {group.periods}w (Serentak)
                                       </span>
-                                      <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                                        · {group.periods}w
-                                      </span>
-                                    </button>
+                                    </div>
                                   );
-                                }
+                                })}
+                              </div>
+                            </td>
 
-                                return (
-                                  <div
-                                    key={group.key}
-                                    className="px-2.5 py-1 rounded-md bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 inline-flex flex-wrap items-center gap-1.5"
-                                  >
-                                    {group.classIds.map((clsId, cIdx) => {
-                                      const cls = classMap.get(clsId);
-                                      return (
-                                        <React.Fragment key={clsId}>
-                                          {cIdx > 0 && (
-                                            <span className="text-[11px] font-bold text-indigo-500">
-                                              +
-                                            </span>
-                                          )}
-                                          <button
-                                            type="button"
-                                            onClick={() => onSelectClass(clsId)}
-                                            className="font-bold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 hover:underline cursor-pointer"
-                                          >
-                                            {cls?.name || clsId}{' '}
-                                            <span className="text-[11px] font-extrabold text-indigo-700 dark:text-indigo-300">
-                                              ({cls?.shortName || clsId})
-                                            </span>
-                                          </button>
-                                        </React.Fragment>
-                                      );
-                                    })}
-                                    <span className="text-[11px] font-mono font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
-                                      · {group.periods}w (Serentak)
-                                    </span>
-                                  </div>
-                                );
-                              })}
+                            <td className="py-2.5 px-3 text-right font-mono font-extrabold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                              {row.totalPeriods} Waktu
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+
+              return (
+                <div>
+                  {subjectStats.length > 0 ? (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+                      {columns.map((col, colIdx) => (
+                        <div
+                          key={colIdx}
+                          className="min-w-0 flex flex-col justify-between bg-white dark:bg-slate-900"
+                        >
+                          {col.rows.length > 0 ? (
+                            renderStatTable(col.rows, col.startIdx)
+                          ) : (
+                            <div className="p-6 text-center text-xs text-slate-400 dark:text-slate-500 italic">
+                              —
                             </div>
-                          </td>
-
-                          <td className="py-2.5 px-4 text-right font-mono font-extrabold text-slate-900 dark:text-white tabular-nums">
-                            {row.totalPeriods} Waktu
-                          </td>
-                        </tr>
-                      );
-                    })
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   ) : (
-                    <tr>
-                      <td
-                        colSpan={4}
-                        className="py-6 px-4 text-center text-slate-400 dark:text-slate-500 italic"
-                      >
-                        Tiada sesi pengajaran dijadualkan untuk guru ini.
-                      </td>
-                    </tr>
+                    <div className="py-6 px-4 text-center text-xs text-slate-400 dark:text-slate-500 italic">
+                      Tiada sesi pengajaran dijadualkan untuk guru ini.
+                    </div>
                   )}
-                </tbody>
 
-                <tfoot>
-                  <tr className="bg-slate-50/90 dark:bg-slate-800/70 border-t-2 border-slate-200 dark:border-slate-700 text-xs font-extrabold text-slate-900 dark:text-white">
-                    <td
-                      colSpan={3}
-                      className="py-3 px-4 text-right uppercase tracking-wide border-r border-slate-200 dark:border-slate-800"
-                    >
+                  <div className="bg-slate-50/90 dark:bg-slate-800/70 border-t-2 border-slate-200 dark:border-slate-700 py-3 px-4 flex flex-wrap items-center justify-end gap-4 text-xs font-extrabold text-slate-900 dark:text-white">
+                    <span className="uppercase tracking-wide">
                       Jumlah Waktu Keseluruhan Seminggu (Jadual Guru{' '}
                       {teacher.shortName})
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-sm text-rose-600 dark:text-rose-400 tabular-nums">
+                    </span>
+                    <span className="font-mono text-sm text-rose-600 dark:text-rose-400 tabular-nums">
                       {totalAllSubjectPeriods} Waktu
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         );
       })()}

@@ -16,17 +16,25 @@ import {
   getUniqueTeacherSessions,
 } from '../utils/timetableEngine';
 import {
+  generateAscTimetableProgressive,
+  type AscGenerationProgress,
+} from '../ascgeneration/index.ts';
+import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
   Clock,
+  Cpu,
   ExternalLink,
+  Loader2,
   LogIn,
   LogOut,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Square,
+  X,
 } from 'lucide-react';
 
 interface GeneratorAuditViewProps {
@@ -47,6 +55,7 @@ interface GeneratorAuditViewProps {
   onSignOutCloud: () => void;
   onSyncNow: () => void;
   onGenerateNow: () => void;
+  onApplyAscItems: (items: ScheduledItem[]) => void;
   onAutoFixOverlaps: () => void;
   onResetDefaults: () => void;
   onSelectTeacher: (teacherId: string) => void;
@@ -58,6 +67,7 @@ export const GeneratorAuditView: React.FC<GeneratorAuditViewProps> = ({
   lessonCards,
   teachers,
   classes,
+  subjects,
   tahapConfigs,
   conflicts,
   lastGeneratedAt,
@@ -70,16 +80,52 @@ export const GeneratorAuditView: React.FC<GeneratorAuditViewProps> = ({
   onSignOutCloud,
   onSyncNow,
   onGenerateNow,
+  onApplyAscItems,
   onAutoFixOverlaps,
   onResetDefaults,
   onSelectTeacher,
   onSelectClass,
 }) => {
   const [workspaceInput, setWorkspaceInput] = React.useState(workspaceId);
+  const [isAscModalOpen, setIsAscModalOpen] = React.useState(false);
+  const [ascProgress, setAscProgress] =
+    React.useState<AscGenerationProgress | null>(null);
+  const ascAbortRef = React.useRef(false);
 
   React.useEffect(() => {
     setWorkspaceInput(workspaceId);
   }, [workspaceId]);
+
+  const handleStartAscGeneration = async () => {
+    ascAbortRef.current = false;
+    setIsAscModalOpen(true);
+
+    const result = await generateAscTimetableProgressive(
+      lessonCards,
+      teachers,
+      classes,
+      subjects,
+      tahapConfigs,
+      {
+        repeatUntilComplete: true,
+        shouldStop: () => ascAbortRef.current,
+        onProgress: (prog) => setAscProgress(prog),
+        onBestItems: (bestItems) => {
+          if (bestItems.length > 0) {
+            onApplyAscItems(bestItems);
+          }
+        },
+      }
+    );
+
+    if (result.items.length > 0) {
+      onApplyAscItems(result.items);
+    }
+  };
+
+  const handleStopAscGeneration = () => {
+    ascAbortRef.current = true;
+  };
 
   const classMap = new Map(classes.map((c) => [c.id, c]));
 
@@ -222,7 +268,7 @@ export const GeneratorAuditView: React.FC<GeneratorAuditViewProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-start gap-3 shrink-0">
             <button
               type="button"
               onClick={onResetDefaults}
@@ -232,14 +278,34 @@ export const GeneratorAuditView: React.FC<GeneratorAuditViewProps> = ({
               <span>Set Semula Data Asal</span>
             </button>
 
-            <button
-              type="button"
-              onClick={onGenerateNow}
-              className="px-5 py-2.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg inline-flex items-center gap-2 cursor-pointer transition-colors shadow-xs"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>Jana Jadual Lengkap Sekarang</span>
-            </button>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={onGenerateNow}
+                className="px-5 py-2.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>Jana Jadual Lengkap Sekarang</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleStartAscGeneration()}
+                disabled={ascProgress?.status === 'running'}
+                className="px-5 py-2.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+              >
+                {ascProgress?.status === 'running' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Cpu className="w-4 h-4" />
+                )}
+                <span>
+                  {ascProgress?.status === 'running'
+                    ? 'Menjana ASC (0 Baki)...'
+                    : 'Jana ASC'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -602,6 +668,255 @@ export const GeneratorAuditView: React.FC<GeneratorAuditViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Centered Pop-up Progress Modal for Jana ASC */}
+      {isAscModalOpen && ascProgress && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="asc-generator-modal-title"
+        >
+          <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-800/50">
+              <div className="flex items-center gap-3">
+                <div
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                    ascProgress.status === 'completed'
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : ascProgress.status === 'impossible' ||
+                        ascProgress.status === 'stopped'
+                      ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                      : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                  }`}
+                >
+                  {ascProgress.status === 'running' ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : ascProgress.status === 'completed' ? (
+                    <CheckCircle2 className="w-5 h-5" />
+                  ) : (
+                    <AlertTriangle className="w-5 h-5" />
+                  )}
+                </div>
+                <div>
+                  <h2
+                    id="asc-generator-modal-title"
+                    className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white"
+                  >
+                    Enjin Penjana Jadual aSc TimeTables (Jana ASC)
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Penjadualan Bitmask, MRV &amp; Rantaian Penyingkiran Sehingga 0 Kad Tertinggal
+                  </p>
+                </div>
+              </div>
+
+              {ascProgress.status !== 'running' && (
+                <button
+                  type="button"
+                  onClick={() => setIsAscModalOpen(false)}
+                  aria-label="Tutup tetingkap"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-6 space-y-5">
+              {/* Progress Bar */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-800 dark:text-slate-200 truncate">
+                    {ascProgress.phase}
+                  </span>
+                  <span className="font-mono font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums shrink-0">
+                    {ascProgress.progressPercent}%
+                  </span>
+                </div>
+
+                <div className="w-full h-3 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden border border-slate-200/70 dark:border-slate-700/70">
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ${
+                      ascProgress.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : ascProgress.status === 'impossible' ||
+                          ascProgress.status === 'stopped'
+                        ? 'bg-amber-500'
+                        : 'bg-indigo-600'
+                    }`}
+                    style={{ width: `${ascProgress.progressPercent}%` }}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  <span>
+                    {ascProgress.repeatUntilComplete || ascProgress.maxAttempts === 0
+                      ? `Percubaan #${ascProgress.attempt} (Ulang sehingga 0 kad tertinggal)`
+                      : `Percubaan #${ascProgress.attempt} / ${ascProgress.maxAttempts}`}
+                  </span>
+                  <span>
+                    Masa: {(ascProgress.elapsedMs / 1000).toFixed(2)}s
+                  </span>
+                </div>
+              </div>
+
+              {/* Live Metric Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">
+                    Kad Ditempatkan
+                  </div>
+                  <div className="mt-1 text-lg font-extrabold font-mono text-slate-900 dark:text-white tabular-nums">
+                    {ascProgress.placedCards}/{ascProgress.totalCards}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-mono tabular-nums">
+                    {ascProgress.placedPeriods}/{ascProgress.totalPeriods}w
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">
+                    Baki Kad Tertinggal
+                  </div>
+                  <div
+                    className={`mt-1 text-lg font-extrabold font-mono tabular-nums ${
+                      ascProgress.unplacedCards === 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {ascProgress.unplacedCards}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {ascProgress.unplacedCards === 0
+                      ? 'Semua Selesai'
+                      : 'Sedang diselesaikan'}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">
+                    Pertindihan Masa
+                  </div>
+                  <div
+                    className={`mt-1 text-lg font-extrabold font-mono tabular-nums ${
+                      ascProgress.overlapConflicts === 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {ascProgress.overlapConflicts}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-mono">
+                    aSc Bitmask: {ascProgress.ascAudit.bitmaskConflicts}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">
+                    Audit Rehat Guru
+                  </div>
+                  <div className="mt-1 text-sm font-extrabold font-mono text-slate-900 dark:text-white tabular-nums">
+                    {ascProgress.sameClass3Plus} / {ascProgress.diffClass4Plus}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    Max 3+ Sama / 4+ Beza
+                  </div>
+                </div>
+              </div>
+
+              {/* Remaining Unplaced Cards List (if any during solving) */}
+              {ascProgress.unplacedLabels.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 space-y-1.5">
+                  <div className="text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                    Kad Dalam Giliran Rantaian Penyingkiran:
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ascProgress.unplacedLabels.map((lbl, i) => (
+                      <span
+                        key={`${lbl}_${i}`}
+                        className="px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900/70 border border-amber-300/70 dark:border-amber-700 text-[11px] font-mono text-amber-900 dark:text-amber-200"
+                      >
+                        {lbl}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Live Solver Log Box */}
+              <div className="rounded-xl bg-slate-950 text-slate-200 p-3.5 font-mono text-[11px] space-y-1 max-h-36 overflow-y-auto border border-slate-800">
+                {ascProgress.logs.map((entry, idx) => (
+                  <div key={idx} className="leading-relaxed text-slate-300">
+                    {entry}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Modal Footer Actions */}
+            <div className="px-6 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                aSc Relational Audit: {ascProgress.ascAudit.cardsCount} kad aktif /{' '}
+                {ascProgress.ascAudit.lessonsCount} pelajaran
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {ascProgress.status === 'running' ? (
+                  <button
+                    type="button"
+                    onClick={handleStopAscGeneration}
+                    className="px-4 py-2 text-xs font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span>Henti</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleStartAscGeneration()}
+                      className="px-3.5 py-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>
+                        {ascProgress.unplacedCards > 0
+                          ? 'Teruskan Ulang (Jana ASC)'
+                          : 'Jana Semula ASC'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsAscModalOpen(false)}
+                      className="px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 rounded-lg cursor-pointer"
+                    >
+                      Tutup
+                    </button>
+
+                    {classes[0] && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAscModalOpen(false);
+                          onSelectClass(classes[0].id);
+                        }}
+                        className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Lihat Jadual Kelas</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
