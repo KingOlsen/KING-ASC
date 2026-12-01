@@ -19,13 +19,20 @@ import type {
 } from '../types/timetable';
 import {
   DAYS,
+  TEACHER_HARD_MAX_CONSECUTIVE_PERIODS,
+  TEACHER_HARD_MAX_DAILY_PERIODS,
+  TEACHER_TARGET_MAX_CONSECUTIVE_PERIODS,
+  TEACHER_TARGET_MAX_DAILY_PERIODS,
   areClassSlotsContinuousOrAdjacent,
   evaluateTimetableQuality,
   getCardClassIds,
   getClassPeriods,
   getMaxDailyPeriodsForSubject,
   getSubjectWeeklyPeriods,
+  getTeacherAvailableDays,
   getTeacherConsecutiveWithCandidate,
+  getTeacherMinFeasibleDailyCap,
+  getUniqueTeacherSessions,
   intervalsOverlap,
   isInTimeOff,
   isSinglePeriodPerDaySubject,
@@ -34,9 +41,24 @@ import {
   validateTimetable,
 } from '../utils/timetableEngine';
 
+export type AscSolverStage =
+  | 'init'
+  | 'mrv'
+  | 'ejection'
+  | 'alns'
+  | 'audit'
+  | 'completed'
+  | 'stopped'
+  | 'impossible';
+
 export interface AscGenerationProgress {
   status: 'running' | 'completed' | 'stopped' | 'impossible';
+  stage?: AscSolverStage;
   phase: string;
+  currentCardLabel?: string;
+  currentAttemptPlaced?: number;
+  currentAttemptTotal?: number;
+  currentAttemptPeriods?: number;
   attempt: number;
   maxAttempts: number;
   repeatUntilComplete?: boolean;
@@ -50,6 +72,10 @@ export interface AscGenerationProgress {
   sameClass3Plus: number;
   diffClass4Plus: number;
   diffClass3: number;
+  consecutive5Plus?: number;
+  consecutive4?: number;
+  zeroLessonDayTeachers?: number;
+  dailyOver7Teachers?: number;
   progressPercent: number;
   elapsedMs: number;
   unplacedLabels: string[];
@@ -442,7 +468,17 @@ function runAscSolverAttempt(
   tahapConfigs: TahapPeriodConfig[],
   seed: number,
   difficultyWeights: Map<string, number>,
-  preferTightBreakSpacing = true
+  preferTightBreakSpacing = true,
+  hooks?: {
+    shouldStop?: () => boolean;
+    onSubProgress?: (sub: {
+      stage: 'mrv' | 'ejection' | 'alns';
+      placedCards: number;
+      totalCards: number;
+      placedPeriods: number;
+      currentCardLabel?: string;
+    }) => void;
+  }
 ): {
   items: ScheduledItem[];
   unplacedBundles: AscSolverBundle[];
@@ -452,6 +488,26 @@ function runAscSolverAttempt(
   const teacherMap = new Map(teachers.map((t) => [t.id, t]));
   const classMap = new Map(classes.map((c) => [c.id, c]));
   const subjectMap = new Map(subjects.map((s) => [s.id, s]));
+  let lastSubEmitMs = 0;
+
+  const emitSubProgress = (
+    stage: 'mrv' | 'ejection' | 'alns',
+    currentCardLabel?: string,
+    force = false
+  ) => {
+    if (!hooks?.onSubProgress) return;
+    const now = Date.now();
+    if (!force && now - lastSubEmitMs < 30) return;
+    lastSubEmitMs = now;
+    const placedPeriods = scheduled.reduce((sum, item) => sum + item.duration, 0);
+    hooks.onSubProgress({
+      stage,
+      placedCards: records.length,
+      totalCards: bundles.length,
+      placedPeriods,
+      currentCardLabel,
+    });
+  };
 
   const bundles = buildBundles(
     sanitizedCards,
@@ -537,6 +593,30 @@ function runAscSolverAttempt(
       ).length;
       classAvailableSlotsPerDay.set(`${cls.id}_${d.key}`, Math.max(1, avail));
     }
+  }
+
+  // Precompute per-teacher available days, total blocks, and mathematically feasible hard max daily periods
+  const teacherAvailableDaysMap = new Map<string, DayKey[]>();
+  const teacherFeasibleDailyCap = new Map<string, number>();
+  const teacherBlockCountMap = new Map<string, number>();
+  for (const t of teachers) {
+    const availDays = getTeacherAvailableDays(t, tahapConfigs, classes);
+    teacherAvailableDaysMap.set(t.id, availDays);
+    const blockDurations: number[] = [];
+    for (const card of sanitizedCards) {
+      if (card.teacherIds.includes(t.id)) {
+        blockDurations.push(...card.blocks);
+      }
+    }
+    teacherBlockCountMap.set(t.id, blockDurations.length);
+    teacherFeasibleDailyCap.set(
+      t.id,
+      getTeacherMinFeasibleDailyCap(
+        blockDurations,
+        availDays.length,
+        TEACHER_HARD_MAX_DAILY_PERIODS
+      )
+    );
   }
 
   // Active placements stored as atomic records + flat ScheduledItem list kept in sync
@@ -709,24 +789,42 @@ function runAscSolverAttempt(
         );
         if (teacherBusy) return false;
 
+        const consec = getTeacherConsecutiveWithCandidate(
+          scheduled,
+          classes,
+          tahapConfigs,
+          tId,
+          day,
+          primaryCid,
+          primaryWin.startTime,
+          primaryWin.endTime,
+          primaryWin.periodCodes,
+          bundle.duration,
+          undefined,
+          cardClassIds
+        );
+
+        // HARD RULE (NEVER RELAXED): Maximum 4 consecutive periods with min 1 period (30 min) rest
+        if (
+          consec.totalConsecutivePeriods > TEACHER_HARD_MAX_CONSECUTIVE_PERIODS
+        ) {
+          return false;
+        }
+
+        // HARD RULE (NEVER RELAXED): Maximum 7 periods/day per teacher (or min feasible cap when block structure requires 8)
+        const maxDailyCap =
+          teacherFeasibleDailyCap.get(tId) ?? TEACHER_HARD_MAX_DAILY_PERIODS;
+        if (consec.dayTotalPeriodsAfter > maxDailyCap) {
+          return false;
+        }
+
         if (!relaxConsecutiveLimits) {
-          const consec = getTeacherConsecutiveWithCandidate(
-            scheduled,
-            classes,
-            tahapConfigs,
-            tId,
-            day,
-            primaryCid,
-            primaryWin.startTime,
-            primaryWin.endTime,
-            primaryWin.periodCodes,
-            bundle.duration,
-            undefined,
-            cardClassIds
-          );
+          // Strict/target pass: try <= 3 consecutive periods, < 3 same class, and <= 6 periods/day
           if (
             consec.sameClassConsecutivePeriods >= 3 ||
-            consec.diffClassConsecutivePeriods >= 4
+            consec.totalConsecutivePeriods >
+              TEACHER_TARGET_MAX_CONSECUTIVE_PERIODS ||
+            consec.dayTotalPeriodsAfter > TEACHER_TARGET_MAX_DAILY_PERIODS
           ) {
             return false;
           }
@@ -933,6 +1031,23 @@ function runAscSolverAttempt(
             undefined,
             cardClassIds
           );
+
+          // Strong reward for placing on an empty day so every teacher gets >= 1 lesson/day
+          if (consec.dayTotalPeriodsBefore === 0) {
+            teacherRestPenalty -= 920;
+          }
+
+          // Prefer <= 6 lessons/day; penalize 7 (and >7 heavily)
+          if (consec.dayTotalPeriodsAfter > TEACHER_HARD_MAX_DAILY_PERIODS) {
+            teacherRestPenalty += 4800;
+          } else if (
+            consec.dayTotalPeriodsAfter > TEACHER_TARGET_MAX_DAILY_PERIODS
+          ) {
+            teacherRestPenalty += 1900;
+          } else if (consec.dayTotalPeriodsAfter >= 5) {
+            teacherRestPenalty += (consec.dayTotalPeriodsAfter - 4) * 55;
+          }
+
           if (consec.sameClassConsecutivePeriods >= 3) {
             teacherRestPenalty += 8000;
           } else if (
@@ -941,12 +1056,14 @@ function runAscSolverAttempt(
           ) {
             teacherRestPenalty += 480;
           }
-          if (consec.diffClassConsecutivePeriods >= 4) {
-            teacherRestPenalty += 6500;
-          } else if (consec.diffClassConsecutivePeriods === 3) {
-            teacherRestPenalty += 1450;
+
+          // Prefer <= 3 consecutive periods; allow 4 only with strong penalty
+          if (consec.totalConsecutivePeriods >= 4) {
+            teacherRestPenalty += 2400;
+          } else if (consec.totalConsecutivePeriods === 3) {
+            teacherRestPenalty += 420;
           } else if (consec.diffClassConsecutivePeriods === 2) {
-            teacherRestPenalty += 320;
+            teacherRestPenalty += 120;
           }
         }
       }
@@ -1216,21 +1333,63 @@ function runAscSolverAttempt(
     remaining.push(bundle);
   }
 
-  // STEP 2: Dynamic MRV + Difficulty Weight Ordering
-  // Alternate between strict Phase-A-first (spread 1 block/day before allowing same-day pairs) and immediate greedy Phase A+B
+  // STEP 2: Dynamic MRV + Difficulty Weight Ordering with incremental domain cache
   const stubbornList: AscSolverBundle[] = [];
   const pool = [...remaining];
   const strictSpreadPassFirst = seed % 2 === 0;
   const phaseBQueue: AscSolverBundle[] = [];
 
+  const bundleTeacherSets = new Map<string, Set<string>>();
+  for (const b of pool) {
+    const tSet = new Set<string>();
+    for (const c of b.cards) {
+      for (const tid of c.teacherIds) tSet.add(tid);
+    }
+    bundleTeacherSets.set(b.id, tSet);
+  }
+
+  const domainCache = new Map<string, number>();
+  for (const b of pool) {
+    domainCache.set(b.id, countValidSlots(b, false));
+  }
+
+  const invalidateDomainsFor = (placed: AscSolverBundle) => {
+    const affectedClasses = new Set(placed.classIds);
+    const affectedTeachers = bundleTeacherSets.get(placed.id) || new Set<string>();
+    for (const other of pool) {
+      const sharesClass = other.classIds.some((cid) => affectedClasses.has(cid));
+      if (sharesClass) {
+        domainCache.delete(other.id);
+        continue;
+      }
+      const otherTeachers = bundleTeacherSets.get(other.id);
+      if (otherTeachers) {
+        for (const tid of otherTeachers) {
+          if (affectedTeachers.has(tid)) {
+            domainCache.delete(other.id);
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  emitSubProgress('mrv', pool[0]?.label, true);
+
   while (pool.length > 0) {
+    if (hooks?.shouldStop?.()) break;
+
     let bestIdx = 0;
     let bestRank = -Infinity;
 
     for (let i = 0; i < pool.length; i++) {
       const b = pool[i];
       const weight = difficultyWeights.get(b.id) || 0;
-      const domain = countValidSlots(b, false);
+      let domain = domainCache.get(b.id);
+      if (domain === undefined) {
+        domain = countValidSlots(b, false);
+        domainCache.set(b.id, domain);
+      }
       const mrvBoost = domain === 0 ? 12000 : Math.max(0, 6000 - domain * 180);
       const rank = weight + mrvBoost + b.priorityScore;
       if (rank > bestRank) {
@@ -1241,17 +1400,29 @@ function runAscSolverAttempt(
 
     const [nextBundle] = pool.splice(bestIdx, 1);
 
-    if (tryDirectPlacement(nextBundle, false, false)) continue;
+    if (tryDirectPlacement(nextBundle, false, false)) {
+      invalidateDomainsFor(nextBundle);
+      emitSubProgress('mrv', nextBundle.label);
+      continue;
+    }
     if (strictSpreadPassFirst) {
       phaseBQueue.push(nextBundle);
     } else {
-      if (tryDirectPlacement(nextBundle, true, false)) continue;
+      if (tryDirectPlacement(nextBundle, true, false)) {
+        invalidateDomainsFor(nextBundle);
+        emitSubProgress('mrv', nextBundle.label);
+        continue;
+      }
       stubbornList.push(nextBundle);
     }
   }
 
   for (const nextBundle of phaseBQueue) {
-    if (tryDirectPlacement(nextBundle, true, false)) continue;
+    if (hooks?.shouldStop?.()) break;
+    if (tryDirectPlacement(nextBundle, true, false)) {
+      emitSubProgress('mrv', nextBundle.label);
+      continue;
+    }
     stubbornList.push(nextBundle);
   }
 
@@ -1264,8 +1435,17 @@ function runAscSolverAttempt(
       ((difficultyWeights.get(a.id) || 0) + a.priorityScore)
   );
 
+  if (stubbornList.length > 0) {
+    emitSubProgress('ejection', stubbornList[0]?.label, true);
+  }
+
   for (const b of stubbornList) {
-    ejectionBudget = 240;
+    if (hooks?.shouldStop?.()) {
+      stillUnplaced.push(b);
+      continue;
+    }
+    emitSubProgress('ejection', b.label);
+    ejectionBudget = 220;
     const ok = tryEjectionRelocate(b, 2, Math.max(2, b.duration), false, new Set());
     if (!ok) {
       stillUnplaced.push(b);
@@ -1275,20 +1455,32 @@ function runAscSolverAttempt(
   // STEP 4: Final Ejection Pass allowing relaxed consecutive limits if strictly required to place 100% of cards
   let finalUnplaced: AscSolverBundle[] = [];
   for (const b of stillUnplaced) {
+    if (hooks?.shouldStop?.()) {
+      finalUnplaced.push(b);
+      continue;
+    }
+    emitSubProgress('ejection', b.label);
     if (tryDirectPlacement(b, false, true)) continue;
     if (tryDirectPlacement(b, true, true)) continue;
-    ejectionBudget = 280;
+    ejectionBudget = 240;
     const ok = tryEjectionRelocate(b, 3, Math.max(2, b.duration), true, new Set());
     if (!ok) {
       finalUnplaced.push(b);
     }
   }
 
-  // STEP 5: ALNS Ruin-and-Recreate Neighborhood Repair so zero cards remain unplaced
-  if (finalUnplaced.length > 0) {
+  // STEP 5: ALNS Ruin-and-Recreate Neighborhood Repair with per-card time budget
+  if (finalUnplaced.length > 0 && !hooks?.shouldStop?.()) {
     const nextUnplaced: AscSolverBundle[] = [];
+    emitSubProgress('alns', finalUnplaced[0]?.label, true);
 
     for (const ub of finalUnplaced) {
+      if (hooks?.shouldStop?.()) {
+        nextUnplaced.push(ub);
+        continue;
+      }
+      emitSubProgress('alns', ub.label);
+
       if (tryDirectPlacement(ub, false, true) || tryDirectPlacement(ub, true, true)) {
         continue;
       }
@@ -1302,27 +1494,26 @@ function runAscSolverAttempt(
       const windows = getValidClassWindows(schoolClass, ub.duration);
       const dayIndices = DAYS.map((_, i) => i).sort(() => nextRand() - 0.5);
       const shuffledWindows = [...windows].sort(() => nextRand() - 0.5);
+      const cardDeadline = Date.now() + 240;
       let rescued = false;
 
       for (const dIdx of dayIndices) {
-        if (rescued) break;
+        if (rescued || Date.now() > cardDeadline || hooks?.shouldStop?.()) break;
         const day = DAYS[dIdx].key;
         const dayMask = encodeBitmask([dIdx], DAYS.length);
 
         for (const win of shuffledWindows) {
-          if (rescued) break;
+          if (rescued || Date.now() > cardDeadline || hooks?.shouldStop?.()) break;
 
           const recordsBackup = records.slice();
           const scheduledBackup = scheduled.slice();
 
-          // Collect slot blockers AND any non-locked same-class same-day blockers if daily cap prevents placement
           const slotBlockers = findConflictingRecordsAtSlot(ub, day, dayMask, win);
           if (slotBlockers.some((r) => r.isLocked)) continue;
 
           const extraDisplaced: PlacedAtomicRecord[] = [];
           for (const rec of slotBlockers) removeRecord(rec);
 
-          // Also clear same-subject same-day non-locked blockers if daily/adjacency blocks `ub`
           if (!canPlaceBundle(ub, day, dayMask, win, true, true)) {
             const ubSubjSet = new Set(ub.cards.map((c) => c.subjectId));
             const ubClassSet = new Set(ub.classIds);
@@ -1348,11 +1539,15 @@ function runAscSolverAttempt(
 
             let allRestored = true;
             for (const disp of allDisplaced) {
+              if (Date.now() > cardDeadline || hooks?.shouldStop?.()) {
+                allRestored = false;
+                break;
+              }
               let ok =
                 tryDirectPlacement(disp.bundle, false, false) ||
                 tryDirectPlacement(disp.bundle, true, false);
               if (!ok) {
-                ejectionBudget = 160;
+                ejectionBudget = 120;
                 ok = tryEjectionRelocate(
                   disp.bundle,
                   2,
@@ -1367,7 +1562,7 @@ function runAscSolverAttempt(
                   tryDirectPlacement(disp.bundle, true, true);
               }
               if (!ok) {
-                ejectionBudget = 200;
+                ejectionBudget = 150;
                 ok = tryEjectionRelocate(
                   disp.bundle,
                   2,
@@ -1401,6 +1596,214 @@ function runAscSolverAttempt(
     }
 
     finalUnplaced = nextUnplaced;
+  }
+
+  // STEP 6: Post-Placement Repair & Soft Polish (ensure min 1 lesson/day for every teacher & minimize 4-consecutive / 7-day loads)
+  if (!hooks?.shouldStop?.()) {
+    const polishDeadline = Date.now() + 90;
+
+    // Helper: try moving a specific placed record `rec` to a specific target day (direct or 1-for-1 swap)
+    const tryMoveRecordToDay = (
+      rec: PlacedAtomicRecord,
+      targetDay: DayKey,
+      relaxSoft: boolean
+    ): boolean => {
+      if (rec.isLocked || rec.day === targetDay) return false;
+      const cls = classMap.get(rec.bundle.classId);
+      if (!cls) return false;
+      const targetDIdx = DAYS.findIndex((d) => d.key === targetDay);
+      if (targetDIdx < 0) return false;
+      const targetDayMask = encodeBitmask([targetDIdx], DAYS.length);
+      const windows = getValidClassWindows(cls, rec.bundle.duration);
+
+      const recordsBackup = records.slice();
+      const scheduledBackup = scheduled.slice();
+      removeRecord(rec);
+
+      // Direct move to targetDay
+      const directCandidates: { win: ClassWindow; score: number }[] = [];
+      for (const allowSame of [false, true]) {
+        for (const win of windows) {
+          if (
+            canPlaceBundle(
+              rec.bundle,
+              targetDay,
+              targetDayMask,
+              win,
+              allowSame,
+              relaxSoft
+            )
+          ) {
+            directCandidates.push({
+              win,
+              score:
+                (allowSame ? 600 : 0) +
+                scoreCandidate(rec.bundle, targetDIdx, targetDay, win, windows),
+            });
+          }
+        }
+        if (directCandidates.length > 0) break;
+      }
+
+      if (directCandidates.length > 0) {
+        directCandidates.sort((a, b) => a.score - b.score);
+        commitRecord(
+          rec.bundle,
+          targetDay,
+          targetDayMask,
+          directCandidates[0].win,
+          false
+        );
+        return true;
+      }
+
+      // Restore before trying 1-for-1 swap
+      records.length = 0;
+      records.push(...recordsBackup);
+      scheduled.length = 0;
+      scheduled.push(...scheduledBackup);
+
+      // Try 1-for-1 swap with a non-locked record of the same primary class on targetDay
+      const swapCandidates = records.filter(
+        (other) =>
+          !other.isLocked &&
+          other !== rec &&
+          other.day === targetDay &&
+          other.bundle.classId === rec.bundle.classId &&
+          other.bundle.duration === rec.bundle.duration
+      );
+
+      const sourceDIdx = DAYS.findIndex((d) => d.key === rec.day);
+      const sourceDayMask = encodeBitmask(
+        [sourceDIdx >= 0 ? sourceDIdx : 0],
+        DAYS.length
+      );
+
+      for (const other of swapCandidates) {
+        if (Date.now() > polishDeadline) break;
+        const recSnap = records.slice();
+        const schSnap = scheduled.slice();
+        removeRecord(rec);
+        removeRecord(other);
+
+        const okRec =
+          canPlaceBundle(
+            rec.bundle,
+            targetDay,
+            targetDayMask,
+            other.win,
+            false,
+            relaxSoft
+          ) ||
+          canPlaceBundle(
+            rec.bundle,
+            targetDay,
+            targetDayMask,
+            other.win,
+            true,
+            relaxSoft
+          );
+
+        if (okRec) {
+          commitRecord(rec.bundle, targetDay, targetDayMask, other.win, false);
+          const okOther =
+            canPlaceBundle(
+              other.bundle,
+              rec.day,
+              sourceDayMask,
+              rec.win,
+              false,
+              relaxSoft
+            ) ||
+            canPlaceBundle(
+              other.bundle,
+              rec.day,
+              sourceDayMask,
+              rec.win,
+              true,
+              relaxSoft
+            );
+          if (okOther) {
+            commitRecord(other.bundle, rec.day, sourceDayMask, rec.win, false);
+            return true;
+          }
+        }
+
+        records.length = 0;
+        records.push(...recSnap);
+        scheduled.length = 0;
+        scheduled.push(...schSnap);
+      }
+
+      return false;
+    };
+
+    // 6A. Repair any teacher with a 0-lesson available working day (minimum 1 lesson per day)
+    for (const teacher of teachers) {
+      if (Date.now() > polishDeadline) break;
+      const availDays = teacherAvailableDaysMap.get(teacher.id) || [];
+      const totalBlocks = teacherBlockCountMap.get(teacher.id) || 0;
+      if (totalBlocks < availDays.length) continue;
+
+      for (let pass = 0; pass < 3; pass++) {
+        const uniqueSessions = getUniqueTeacherSessions(scheduled, teacher.id);
+        const dayCounts = new Map<DayKey, number>();
+        const dayBlockCounts = new Map<DayKey, number>();
+        for (const d of availDays) {
+          dayCounts.set(d, 0);
+          dayBlockCounts.set(d, 0);
+        }
+        for (const s of uniqueSessions) {
+          dayCounts.set(s.day, (dayCounts.get(s.day) || 0) + s.duration);
+          dayBlockCounts.set(s.day, (dayBlockCounts.get(s.day) || 0) + 1);
+        }
+
+        const emptyDays = availDays.filter((d) => (dayCounts.get(d) || 0) === 0);
+        if (emptyDays.length === 0) break;
+
+        let fixedAny = false;
+        for (const emptyDay of emptyDays) {
+          if (Date.now() > polishDeadline) break;
+          // Pick donor records on days where this teacher has >= 2 blocks
+          const donorRecords = records
+            .filter(
+              (rec) =>
+                !rec.isLocked &&
+                (dayBlockCounts.get(rec.day) || 0) >= 2 &&
+                rec.items.some((it) => it.teacherIds.includes(teacher.id))
+            )
+            .sort(
+              (a, b) =>
+                (dayCounts.get(b.day) || 0) - (dayCounts.get(a.day) || 0)
+            );
+
+          for (const donor of donorRecords) {
+            // Ensure moving `donor` won't leave any co-teacher on `donor.day` with 0 lessons
+            const recTeachers = Array.from(
+              new Set(donor.items.flatMap((it) => it.teacherIds))
+            );
+            const safeForCoTeachers = recTeachers.every((otherTId) => {
+              if (otherTId === teacher.id) return true;
+              const otherDaySessions = getUniqueTeacherSessions(
+                scheduled,
+                otherTId
+              ).filter((s) => s.day === donor.day);
+              return otherDaySessions.length >= 2;
+            });
+            if (!safeForCoTeachers) continue;
+
+            if (
+              tryMoveRecordToDay(donor, emptyDay, false) ||
+              tryMoveRecordToDay(donor, emptyDay, true)
+            ) {
+              fixedAny = true;
+              break;
+            }
+          }
+        }
+        if (!fixedAny) break;
+      }
+    }
   }
 
   return {
@@ -1460,17 +1863,40 @@ export async function generateAscTimetableProgressive(
 
   const difficultyWeights = new Map<string, number>();
   const logs: string[] = [
-    `[aSc Engine] Memulakan penjana berulang sehingga semua ${totalAtomicBundles} blok kad (${totalRequiredPeriods} waktu) ditempatkan sepenuhnya.`,
+    `[ KingNothing Engine ] Memulakan penjana berulang sehingga semua ${totalAtomicBundles} blok kad (${totalRequiredPeriods} waktu) ditempatkan sepenuhnya.`,
   ];
+
+  // Precompute per-teacher feasible daily cap for accurate completion auditing
+  const teacherFeasibleCapAuditMap = new Map<string, number>();
+  for (const t of teachers) {
+    const availDays = getTeacherAvailableDays(t, tahapConfigs, classes);
+    const blockDurs: number[] = [];
+    for (const c of sanitizedCards) {
+      if (c.teacherIds.includes(t.id)) blockDurs.push(...c.blocks);
+    }
+    teacherFeasibleCapAuditMap.set(
+      t.id,
+      getTeacherMinFeasibleDailyCap(
+        blockDurs,
+        availDays.length,
+        TEACHER_HARD_MAX_DAILY_PERIODS
+      )
+    );
+  }
 
   let bestItems: ScheduledItem[] = [];
   let bestConflicts: ConflictReport[] = [];
   let bestUnplacedBundles: AscSolverBundle[] = [];
   let bestUnplacedBlockConflicts = Infinity;
   let bestOverlapCount = Infinity;
+  let bestConsecutive5Plus = Infinity;
+  let bestZeroLessonDay = Infinity;
+  let bestDailyOverFeasible = Infinity;
   let bestSameClass3Plus = Infinity;
   let bestDiffClass4Plus = Infinity;
   let bestDiffClass3 = Infinity;
+  let bestConsecutive4 = Infinity;
+  let bestDaily7 = Infinity;
   let bestConsecutivePenalty = Infinity;
   let bestAscTimetable: NormalizedTimetable = normalizeDbiTables(
     buildDbiFromSolvedState(
@@ -1488,7 +1914,11 @@ export async function generateAscTimetableProgressive(
   let finalStatus: AscGenerationProgress['status'] = 'running';
   let lastProgress: AscGenerationProgress = {
     status: 'running',
-    phase: 'Menyusun Jadual Bitmask aSc...',
+    stage: 'init',
+    phase: 'Memulakan Enjin Penjadualan Bitmask & MRV...',
+    currentAttemptPlaced: 0,
+    currentAttemptTotal: totalAtomicBundles,
+    currentAttemptPeriods: 0,
     attempt: 0,
     maxAttempts: Number.isFinite(maxAttempts) ? maxAttempts : 0,
     repeatUntilComplete,
@@ -1502,6 +1932,10 @@ export async function generateAscTimetableProgressive(
     sameClass3Plus: 0,
     diffClass4Plus: 0,
     diffClass3: 0,
+    consecutive5Plus: 0,
+    consecutive4: 0,
+    zeroLessonDayTeachers: 0,
+    dailyOver7Teachers: 0,
     progressPercent: 4,
     elapsedMs: 0,
     unplacedLabels: [],
@@ -1515,7 +1949,7 @@ export async function generateAscTimetableProgressive(
   };
 
   options.onProgress?.(lastProgress);
-  await new Promise((resolve) => setTimeout(resolve, 16));
+  await new Promise((resolve) => setTimeout(resolve, 12));
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (options.shouldStop?.()) {
@@ -1526,6 +1960,13 @@ export async function generateAscTimetableProgressive(
       break;
     }
 
+    let loggedEjectionStage = false;
+    let loggedAlnsStage = false;
+    const pushLog = (line: string) => {
+      logs.push(line);
+      if (logs.length > 40) logs.shift();
+    };
+
     const currentSeed = baseSeed + attempt * 7919;
     const solverRes = runAscSolverAttempt(
       sanitizedCards,
@@ -1535,8 +1976,80 @@ export async function generateAscTimetableProgressive(
       tahapConfigs,
       currentSeed,
       difficultyWeights,
-      true
+      true,
+      {
+        shouldStop: options.shouldStop,
+        onSubProgress: (sub) => {
+          if (sub.stage === 'ejection' && !loggedEjectionStage) {
+            loggedEjectionStage = true;
+            pushLog(
+              `[Fasa 2 · Penyingkiran] Percubaan #${attempt}: Menjalankan rantaian penyingkiran untuk ${Math.max(1, sub.totalCards - sub.placedCards)} kad sukar.`
+            );
+          } else if (sub.stage === 'alns' && !loggedAlnsStage) {
+            loggedAlnsStage = true;
+            pushLog(
+              `[Fasa 3 · Baiki ALNS] Percubaan #${attempt}: Membaiki kejiranan ALNS untuk ${Math.max(1, sub.totalCards - sub.placedCards)} kad baki.`
+            );
+          }
+
+          const liveStagePhase =
+            sub.stage === 'mrv'
+              ? `Fasa 1 (Percubaan #${attempt}): Menyusun Kad MRV Bitmask (${sub.placedCards}/${sub.totalCards})`
+              : sub.stage === 'ejection'
+              ? `Fasa 2 (Percubaan #${attempt}): Rantaian Penyingkiran (${sub.totalCards - sub.placedCards} baki)`
+              : `Fasa 3 (Percubaan #${attempt}): Baiki Semula ALNS (${sub.totalCards - sub.placedCards} baki)`;
+
+          const livePct =
+            totalRequiredPeriods > 0
+              ? Math.round((sub.placedPeriods / totalRequiredPeriods) * 100)
+              : 100;
+          const displayPct = Math.min(
+            98,
+            Math.max(lastProgress.progressPercent, Math.max(6, livePct))
+          );
+
+          options.onProgress?.({
+            ...lastProgress,
+            status: 'running',
+            stage: sub.stage,
+            phase: liveStagePhase,
+            attempt,
+            currentCardLabel: sub.currentCardLabel,
+            currentAttemptPlaced: sub.placedCards,
+            currentAttemptTotal: sub.totalCards,
+            currentAttemptPeriods: sub.placedPeriods,
+            placedCards: Math.max(lastProgress.placedCards, sub.placedCards),
+            unplacedCards:
+              bestItems.length > 0
+                ? lastProgress.unplacedCards
+                : Math.max(0, sub.totalCards - sub.placedCards),
+            placedPeriods: Math.max(lastProgress.placedPeriods, sub.placedPeriods),
+            progressPercent: displayPct,
+            elapsedMs: Date.now() - startTime,
+            logs: [...logs],
+          });
+        },
+      }
     );
+
+    if (options.shouldStop?.()) {
+      finalStatus = 'stopped';
+      logs.push(
+        `[Henti] Penjanaan dihentikan oleh pengguna pada percubaan #${attempt}.`
+      );
+      break;
+    }
+
+    options.onProgress?.({
+      ...lastProgress,
+      status: 'running',
+      stage: 'audit',
+      phase: `Fasa 4 (Percubaan #${attempt}): Mengaudit Konflik & Rehat Guru...`,
+      attempt,
+      currentCardLabel: undefined,
+      elapsedMs: Date.now() - startTime,
+      logs: [...logs],
+    });
 
     const candidateConflicts = validateTimetable(
       solverRes.items,
@@ -1576,7 +2089,6 @@ export async function generateAscTimetableProgressive(
     for (const ub of solverRes.unplacedBundles) {
       difficultyWeights.set(ub.id, (difficultyWeights.get(ub.id) || 0) + 55000);
     }
-    // Also boost bundles matching any remaining UNPLACED_BLOCK conflict cards
     if (unplacedBlockConflicts.length > 0) {
       const unplacedCardIds = new Set(
         unplacedBlockConflicts.flatMap((c) => c.lessonCardIds || [])
@@ -1585,6 +2097,16 @@ export async function generateAscTimetableProgressive(
         if (Array.from(unplacedCardIds).some((cid) => k.includes(cid))) {
           difficultyWeights.set(k, v + 30000);
         }
+      }
+    }
+
+    let dailyOverFeasibleCount = 0;
+    for (const t of teachers) {
+      const tAudit = quality.teacherAudits.get(t.id);
+      const cap =
+        teacherFeasibleCapAuditMap.get(t.id) ?? TEACHER_HARD_MAX_DAILY_PERIODS;
+      if (tAudit && tAudit.maxDailyPeriods > cap) {
+        dailyOverFeasibleCount += 1;
       }
     }
 
@@ -1597,19 +2119,36 @@ export async function generateAscTimetableProgressive(
       bestUnplacedBlockConflicts
     );
 
-    const isBetter =
-      bestItems.length === 0 ||
-      totalUnplacedCount < bestTotalUnplacedCount ||
-      (totalUnplacedCount === bestTotalUnplacedCount &&
-        overlapConflicts.length < bestOverlapCount) ||
-      (totalUnplacedCount === bestTotalUnplacedCount &&
-        overlapConflicts.length === bestOverlapCount &&
-        (quality.teachersWithSameClass3Plus < bestSameClass3Plus ||
-          (quality.teachersWithSameClass3Plus === bestSameClass3Plus &&
-            quality.teachersWithDiffClass4Plus < bestDiffClass4Plus) ||
-          (quality.teachersWithSameClass3Plus === bestSameClass3Plus &&
-            quality.teachersWithDiffClass4Plus === bestDiffClass4Plus &&
-            quality.totalConsecutivePenalty < bestConsecutivePenalty)));
+    const compareCandidateBetter = (): boolean => {
+      if (bestItems.length === 0) return true;
+      if (totalUnplacedCount !== bestTotalUnplacedCount) {
+        return totalUnplacedCount < bestTotalUnplacedCount;
+      }
+      if (overlapConflicts.length !== bestOverlapCount) {
+        return overlapConflicts.length < bestOverlapCount;
+      }
+      if (quality.teachersWithConsecutive5Plus !== bestConsecutive5Plus) {
+        return quality.teachersWithConsecutive5Plus < bestConsecutive5Plus;
+      }
+      if (quality.teachersWithZeroLessonDay !== bestZeroLessonDay) {
+        return quality.teachersWithZeroLessonDay < bestZeroLessonDay;
+      }
+      if (dailyOverFeasibleCount !== bestDailyOverFeasible) {
+        return dailyOverFeasibleCount < bestDailyOverFeasible;
+      }
+      if (quality.teachersWithSameClass3Plus !== bestSameClass3Plus) {
+        return quality.teachersWithSameClass3Plus < bestSameClass3Plus;
+      }
+      if (quality.teachersWithConsecutive4 !== bestConsecutive4) {
+        return quality.teachersWithConsecutive4 < bestConsecutive4;
+      }
+      if (quality.teachersWithDaily7 !== bestDaily7) {
+        return quality.teachersWithDaily7 < bestDaily7;
+      }
+      return quality.totalConsecutivePenalty < bestConsecutivePenalty;
+    };
+
+    const isBetter = compareCandidateBetter();
 
     if (isBetter) {
       bestItems = solverRes.items;
@@ -1617,9 +2156,14 @@ export async function generateAscTimetableProgressive(
       bestUnplacedBundles = solverRes.unplacedBundles;
       bestUnplacedBlockConflicts = unplacedBlockConflicts.length;
       bestOverlapCount = overlapConflicts.length;
+      bestConsecutive5Plus = quality.teachersWithConsecutive5Plus;
+      bestZeroLessonDay = quality.teachersWithZeroLessonDay;
+      bestDailyOverFeasible = dailyOverFeasibleCount;
       bestSameClass3Plus = quality.teachersWithSameClass3Plus;
       bestDiffClass4Plus = quality.teachersWithDiffClass4Plus;
       bestDiffClass3 = quality.teachersWithDiffClass3;
+      bestConsecutive4 = quality.teachersWithConsecutive4;
+      bestDaily7 = quality.teachersWithDaily7;
       bestConsecutivePenalty = quality.totalConsecutivePenalty;
       bestAscTimetable = ascTimetable;
       options.onBestItems?.(bestItems);
@@ -1640,28 +2184,39 @@ export async function generateAscTimetableProgressive(
       bestUnplacedBlockConflicts === 0 &&
       bestOverlapCount === 0 &&
       allPeriodsPlaced;
+    const hardTeacherRulesSatisfied =
+      bestConsecutive5Plus === 0 &&
+      bestZeroLessonDay === 0 &&
+      bestDailyOverFeasible === 0;
 
-    let phaseLabel = 'Fasa 1: Penjadualan Bitmask & MRV aSc';
+    let phaseLabel = 'Fasa 1: Penjadualan Bitmask & MRV';
+    let nextStage: AscSolverStage = 'audit';
     if (!allPlacedZeroOverlap) {
       phaseLabel = `Fasa 2: Mengulang Penjanaan & Rantaian Penyingkiran (${effectiveUnplacedCards} kad tertinggal, ${bestPlacedPeriods}/${totalRequiredPeriods}w)`;
-    } else if (bestSameClass3Plus > 0 || bestDiffClass4Plus > 0) {
+      nextStage = 'ejection';
+    } else if (!hardTeacherRulesSatisfied) {
       phaseLabel =
-        'Fasa 3: Pengoptimuman Rehat Guru (<3 Kelas Sama, <4 Kelas Berbeza)';
+        'Fasa 4: Mematuhi Peraturan Guru (Max 4 Berterusan, Min 1 Waktu/Hari, Had Harian)';
+      nextStage = 'audit';
+    } else if (bestSameClass3Plus > 0 || bestConsecutive4 > 0) {
+      phaseLabel =
+        'Fasa 4: Pengoptimuman Rehat Guru (Saranan ≤3 Berterusan, ≤6 Waktu/Hari)';
+      nextStage = 'audit';
     } else {
       phaseLabel =
         'Selesai: Semua 100% Kad Berjaya Dijadualkan (0 Kad Tertinggal)!';
+      nextStage = 'completed';
     }
 
     if (
       attempt === 1 ||
       allPlacedZeroOverlap ||
       isBetter ||
-      attempt % 3 === 0
+      attempt % 2 === 0
     ) {
-      logs.push(
-        `[Percubaan #${attempt}] Kad: ${bestPlacedCards}/${solverRes.totalBundles} (${bestPlacedPeriods}/${totalRequiredPeriods}w) · Baki: ${effectiveUnplacedCards} · Pertindihan: ${bestOverlapCount}`
+      pushLog(
+        `[Percubaan #${attempt}] Kad: ${bestPlacedCards}/${solverRes.totalBundles} (${bestPlacedPeriods}/${totalRequiredPeriods}w) · Baki: ${effectiveUnplacedCards} · Pertindihan: ${bestOverlapCount} · 5+Berterusan: ${bestConsecutive5Plus} · 0-Hari: ${bestZeroLessonDay}`
       );
-      if (logs.length > 14) logs.shift();
     }
 
     const rawPct =
@@ -1669,11 +2224,11 @@ export async function generateAscTimetableProgressive(
         ? Math.round((bestPlacedPeriods / totalRequiredPeriods) * 100)
         : 100;
 
-    if (allPlacedZeroOverlap) {
-      if (bestSameClass3Plus === 0 && bestDiffClass4Plus === 0) {
+    if (allPlacedZeroOverlap && hardTeacherRulesSatisfied) {
+      if (bestSameClass3Plus === 0 && bestConsecutive4 === 0 && bestDaily7 === 0) {
         finalStatus = 'completed';
       } else if (polishRemaining === 0) {
-        polishRemaining = 4;
+        polishRemaining = 2;
       } else {
         polishRemaining -= 1;
         if (polishRemaining === 0) {
@@ -1682,12 +2237,23 @@ export async function generateAscTimetableProgressive(
       }
     }
 
+    if (finalStatus === 'completed') {
+      pushLog(
+        `[Berjaya] [ KingNothing Engine ] 100% kad (${bestPlacedCards}/${solverRes.totalBundles}, ${bestPlacedPeriods}w) dijadualkan · 0 pertindihan · Max ≤4 masa berterusan (0 guru 5+) · Min 1 waktu/hari dipatuhi!`
+      );
+    }
+
     lastProgress = {
       status: finalStatus === 'completed' ? 'completed' : 'running',
+      stage: finalStatus === 'completed' ? 'completed' : nextStage,
       phase:
         finalStatus === 'completed'
           ? 'Selesai: Semua Kad Sudah Dijadualkan (0 Kad Tertinggal)!'
           : phaseLabel,
+      currentCardLabel: undefined,
+      currentAttemptPlaced: bestPlacedCards,
+      currentAttemptTotal: solverRes.totalBundles,
+      currentAttemptPeriods: bestPlacedPeriods,
       attempt,
       maxAttempts: Number.isFinite(maxAttempts) ? maxAttempts : 0,
       repeatUntilComplete,
@@ -1701,6 +2267,10 @@ export async function generateAscTimetableProgressive(
       sameClass3Plus: bestSameClass3Plus,
       diffClass4Plus: bestDiffClass4Plus,
       diffClass3: bestDiffClass3,
+      consecutive5Plus: bestConsecutive5Plus,
+      consecutive4: bestConsecutive4,
+      zeroLessonDayTeachers: bestZeroLessonDay,
+      dailyOver7Teachers: bestDailyOverFeasible,
       progressPercent:
         finalStatus === 'completed' ? 100 : Math.min(98, Math.max(8, rawPct)),
       elapsedMs: Date.now() - startTime,
@@ -1720,8 +2290,7 @@ export async function generateAscTimetableProgressive(
       break;
     }
 
-    // Yield to browser paint loop so the centered progress popup animates smoothly and Stop button stays responsive
-    await new Promise((resolve) => setTimeout(resolve, 16));
+    await new Promise((resolve) => setTimeout(resolve, 12));
   }
 
   if (finalStatus === 'running') {
@@ -1732,6 +2301,7 @@ export async function generateAscTimetableProgressive(
     lastProgress = {
       ...lastProgress,
       status: finalStatus,
+      stage: finalStatus,
       phase:
         finalStatus === 'completed'
           ? 'Selesai: Semua Kad Sudah Dijadualkan (0 Kad Tertinggal)!'
@@ -1746,6 +2316,7 @@ export async function generateAscTimetableProgressive(
     lastProgress = {
       ...lastProgress,
       status: 'stopped',
+      stage: 'stopped',
       phase: 'Penjanaan Dihentikan Oleh Pengguna',
       elapsedMs: Date.now() - startTime,
       logs: [...logs],

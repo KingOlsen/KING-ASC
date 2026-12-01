@@ -16,6 +16,7 @@ import {
   getUnifiedTeacherPeriods,
   getUniqueTeacherSessions,
   isInTimeOff,
+  timeToMinutes,
 } from '../utils/timetableEngine';
 import { SUBJECT_COLOR_STYLES } from '../data/initialData';
 import { Ban, Clock, ExternalLink, Pencil, Save, ShieldCheck, X } from 'lucide-react';
@@ -366,6 +367,12 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse table-fixed min-w-[1120px]">
+            <colgroup>
+              <col className="w-28" />
+              {unifiedPeriods.map((period) => (
+                <col key={`col_${period.id}`} className="w-24" />
+              ))}
+            </colgroup>
             <thead>
               <tr className="bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800">
                 <th className="w-28 p-3 text-left text-xs font-bold text-slate-600 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 uppercase">
@@ -394,59 +401,205 @@ export const TeacherTimetableView: React.FC<TeacherTimetableViewProps> = ({
                   0
                 );
 
-                // Resolve the 0-based teaching period column range [startCol, endCol] for each session
+                // Base duration of one standard column slot (typically 30 minutes)
+                const baseSlotMinutes = (() => {
+                  const slotDurations = unifiedPeriods
+                    .map(
+                      (p) =>
+                        timeToMinutes(p.endTime) - timeToMinutes(p.startTime)
+                    )
+                    .filter((m) => m > 0);
+                  return slotDurations.length > 0
+                    ? Math.min(...slotDurations)
+                    : 30;
+                })();
+
+                // Resolve the 0-based teaching period column range [startCol, endCol] and expected span for each session
                 const getSessionColumnRange = (
                   s: ScheduledItem
-                ): { startCol: number; endCol: number } => {
+                ): {
+                  startCol: number;
+                  endCol: number;
+                  expectedSpan: number;
+                } => {
+                  const sStartMin = timeToMinutes(s.startTime);
+                  const sEndMin = timeToMinutes(s.endTime);
+                  const clockMins =
+                    sEndMin > sStartMin ? sEndMin - sStartMin : 0;
+
                   const cls = classMap.get(s.classId);
-                  if (cls) {
-                    const teachingPeriods = getClassPeriods(
-                      cls,
-                      tahapConfigs
-                    ).filter((p) => !p.isBreak);
-                    const indices = s.periodCodes
-                      .map((code) =>
-                        teachingPeriods.findIndex((p) => p.code === code)
+                  const teachingPeriods = cls
+                    ? getClassPeriods(cls, tahapConfigs).filter(
+                        (p) => !p.isBreak
                       )
-                      .filter((idx) => idx !== -1);
-                    if (indices.length > 0) {
-                      const minIdx = Math.min(...indices);
-                      const maxIdx = Math.max(...indices);
-                      return { startCol: minIdx, endCol: maxIdx };
-                    }
+                    : [];
+
+                  const matchedByCode =
+                    teachingPeriods.length > 0
+                      ? s.periodCodes
+                          .map((code) =>
+                            teachingPeriods.findIndex((p) => p.code === code)
+                          )
+                          .filter((idx) => idx !== -1)
+                      : [];
+
+                  const matchedByClassClock =
+                    teachingPeriods.length > 0 && clockMins > 0
+                      ? teachingPeriods
+                          .map((p, idx) => ({
+                            idx,
+                            pStart: timeToMinutes(p.startTime),
+                            pEnd: timeToMinutes(p.endTime),
+                          }))
+                          .filter((p) => p.pStart < sEndMin && p.pEnd > sStartMin)
+                          .map((p) => p.idx)
+                      : [];
+
+                  // Compute true column span from duration, periodCodes, and real clock minutes
+                  const matchedSingleSlotMins =
+                    matchedByCode.length === 1 &&
+                    teachingPeriods[matchedByCode[0]]
+                      ? timeToMinutes(
+                          teachingPeriods[matchedByCode[0]].endTime
+                        ) -
+                        timeToMinutes(
+                          teachingPeriods[matchedByCode[0]].startTime
+                        )
+                      : baseSlotMinutes;
+                  const unitMins =
+                    matchedSingleSlotMins > 0
+                      ? Math.min(baseSlotMinutes, matchedSingleSlotMins)
+                      : baseSlotMinutes;
+                  const spanFromClock =
+                    clockMins > 0 && unitMins > 0
+                      ? Math.max(1, Math.round(clockMins / unitMins))
+                      : 1;
+
+                  const expectedSpan = Math.min(
+                    Math.max(1, unifiedPeriods.length),
+                    Math.max(
+                      1,
+                      s.duration || 1,
+                      s.periodCodes.length,
+                      spanFromClock
+                    )
+                  );
+
+                  let indices = matchedByCode;
+                  if (
+                    matchedByClassClock.length >= expectedSpan &&
+                    matchedByCode.length < expectedSpan
+                  ) {
+                    indices = matchedByClassClock;
+                  } else if (
+                    indices.length === 0 &&
+                    matchedByClassClock.length > 0
+                  ) {
+                    indices = matchedByClassClock;
                   }
-                  const parsed = parseInt(s.startPeriodCode, 10);
-                  const startCol = Number.isNaN(parsed)
-                    ? 0
-                    : Math.max(0, parsed - 1);
-                  return {
-                    startCol,
-                    endCol: startCol + Math.max(1, s.duration) - 1,
-                  };
+
+                  if (indices.length === 0 && clockMins > 0) {
+                    indices = unifiedPeriods
+                      .map((p, idx) => ({
+                        idx,
+                        pStart: timeToMinutes(p.startTime),
+                        pEnd: timeToMinutes(p.endTime),
+                      }))
+                      .filter((p) => p.pStart < sEndMin && p.pEnd > sStartMin)
+                      .map((p) => p.idx);
+                  }
+
+                  let startCol: number;
+                  let endCol: number;
+
+                  if (indices.length > 0) {
+                    const minIdx = Math.min(...indices);
+                    const maxIdx = Math.max(...indices);
+                    if (maxIdx - minIdx + 1 >= expectedSpan) {
+                      startCol = minIdx;
+                      endCol = maxIdx;
+                    } else {
+                      const startCodeMatched =
+                        teachingPeriods.length > 0 &&
+                        teachingPeriods.findIndex(
+                          (p) => p.code === s.startPeriodCode
+                        ) !== -1;
+                      if (!startCodeMatched && minIdx > 0) {
+                        endCol = maxIdx;
+                        startCol = Math.max(0, endCol - expectedSpan + 1);
+                      } else {
+                        startCol = minIdx;
+                        endCol = startCol + expectedSpan - 1;
+                      }
+                    }
+                  } else {
+                    const parsed = parseInt(s.startPeriodCode, 10);
+                    startCol = Number.isNaN(parsed)
+                      ? 0
+                      : Math.max(0, parsed - 1);
+                    endCol = startCol + expectedSpan - 1;
+                  }
+
+                  const maxColIdx = Math.max(0, unifiedPeriods.length - 1);
+                  if (endCol > maxColIdx) {
+                    endCol = maxColIdx;
+                    startCol = Math.max(0, endCol - expectedSpan + 1);
+                  }
+                  startCol = Math.max(0, Math.min(startCol, maxColIdx));
+                  endCol = Math.max(startCol, Math.min(endCol, maxColIdx));
+
+                  return { startCol, endCol, expectedSpan };
                 };
 
-                const sessionRanges = daySessions.map((s) => ({
-                  session: s,
-                  ...getSessionColumnRange(s),
-                }));
+                const sessionRanges = daySessions
+                  .map((s) => ({
+                    session: s,
+                    ...getSessionColumnRange(s),
+                  }))
+                  .sort(
+                    (a, b) =>
+                      a.startCol - b.startCol ||
+                      timeToMinutes(a.session.startTime) -
+                        timeToMinutes(b.session.startTime) ||
+                      b.expectedSpan - a.expectedSpan
+                  );
 
+                const renderedSessionIds = new Set<string>();
                 const cells: React.ReactNode[] = [];
                 let uIdx = 0;
 
                 while (uIdx < unifiedPeriods.length) {
                   const uPeriod = unifiedPeriods[uIdx];
 
-                  // Find a session covering this column index `uIdx`
+                  // Find the earliest unrendered session covering this column index `uIdx`
                   const matched = sessionRanges.find(
-                    (r) => uIdx >= r.startCol && uIdx <= r.endCol
+                    (r) =>
+                      !renderedSessionIds.has(r.session.id) &&
+                      uIdx >= r.startCol &&
+                      uIdx <= r.endCol
                   );
 
                   if (matched) {
-                    const { session, endCol } = matched;
-                    const colSpan = Math.max(
-                      1,
-                      Math.min(unifiedPeriods.length - 1, endCol) - uIdx + 1
+                    const { session, endCol, expectedSpan } = matched;
+                    renderedSessionIds.add(session.id);
+
+                    const nextSession = sessionRanges.find(
+                      (r) =>
+                        !renderedSessionIds.has(r.session.id) &&
+                        r.startCol > uIdx
                     );
+                    const maxAllowedEnd = nextSession
+                      ? Math.min(
+                          unifiedPeriods.length - 1,
+                          nextSession.startCol - 1
+                        )
+                      : unifiedPeriods.length - 1;
+                    const desiredEndCol = Math.max(
+                      endCol,
+                      uIdx + expectedSpan - 1
+                    );
+                    const finalEndCol = Math.min(maxAllowedEnd, desiredEndCol);
+                    const colSpan = Math.max(1, finalEndCol - uIdx + 1);
 
                     const sessionClassIds = getScheduledItemClassIds(session);
                     const isJoinedSession = sessionClassIds.length > 1;

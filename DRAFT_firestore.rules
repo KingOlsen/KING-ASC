@@ -72,12 +72,12 @@ service cloud.firestore {
       data.lastGeneratedAt is string && data.lastGeneratedAt.size() >= 1 && data.lastGeneratedAt.size() <= 64 &&
       isValidId(data.ownerId) &&
       data.isSharedWorkspace is bool &&
-      data.teachers is list && data.teachers.size() >= 1 && data.teachers.size() <= 100 && data.teachers[0] is map &&
-      data.classes is list && data.classes.size() >= 1 && data.classes.size() <= 50 && data.classes[0] is map &&
-      data.subjects is list && data.subjects.size() >= 1 && data.subjects.size() <= 50 && data.subjects[0] is map &&
+      data.teachers is list && data.teachers.size() >= 1 && data.teachers.size() <= 200 && data.teachers[0] is map &&
+      data.classes is list && data.classes.size() >= 1 && data.classes.size() <= 100 && data.classes[0] is map &&
+      data.subjects is list && data.subjects.size() >= 1 && data.subjects.size() <= 100 && data.subjects[0] is map &&
       data.tahapConfigs is list && data.tahapConfigs.size() >= 1 && data.tahapConfigs.size() <= 10 && data.tahapConfigs[0] is map &&
-      data.lessonCards is list && data.lessonCards.size() >= 1 && data.lessonCards.size() <= 300 && data.lessonCards[0] is map &&
-      data.scheduledItems is list && data.scheduledItems.size() >= 1 && data.scheduledItems.size() <= 600 && data.scheduledItems[0] is map &&
+      data.lessonCards is list && data.lessonCards.size() <= 600 && (data.lessonCards.size() == 0 || data.lessonCards[0] is map) &&
+      data.scheduledItems is list && data.scheduledItems.size() <= 1500 && (data.scheduledItems.size() == 0 || data.scheduledItems[0] is map) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }

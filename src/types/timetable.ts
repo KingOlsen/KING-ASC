@@ -130,6 +130,7 @@ export interface ConflictReport {
     | 'TEACHER_OVERLAP'
     | 'CLASS_OVERLAP'
     | 'DAILY_SUBJECT_LIMIT'
+    | 'TEACHER_CONSECUTIVE_LIMIT'
     | 'TEACHER_TIME_OFF'
     | 'CLASS_TIME_OFF'
     | 'SUBJECT_TIME_OFF'

@@ -155,8 +155,11 @@ export function getUniqueTeacherSessions(
       (u) =>
         !u.joinGroupId &&
         u.day === item.day &&
-        u.classId === item.classId &&
-        u.startPeriodCode === item.startPeriodCode
+        ((u.classId === item.classId &&
+          u.startPeriodCode === item.startPeriodCode) ||
+          (u.subjectId === item.subjectId &&
+            u.startTime === item.startTime &&
+            u.endTime === item.endTime))
     );
     if (!exists) {
       unique.push(item);
@@ -164,6 +167,93 @@ export function getUniqueTeacherSessions(
   }
 
   return unique;
+}
+
+/**
+ * Returns the list of working days on which a teacher has at least one non-TimeOff teaching period.
+ */
+export function getTeacherAvailableDays(
+  teacher: Teacher,
+  tahapConfigs: TahapPeriodConfig[],
+  classes: SchoolClass[]
+): DayKey[] {
+  const unified = getUnifiedTeacherPeriods(tahapConfigs, classes);
+  if (unified.length === 0) return DAYS.map((d) => d.key);
+  const avail: DayKey[] = [];
+  for (const d of DAYS) {
+    const hasOpenSlot = unified.some(
+      (p) => !isInTimeOff(d.key, p.startTime, p.endTime, teacher.timeOff)
+    );
+    if (hasOpenSlot) avail.push(d.key);
+  }
+  return avail.length > 0 ? avail : DAYS.map((d) => d.key);
+}
+
+/**
+ * Computes the minimum mathematically feasible max-periods-per-day cap for a teacher
+ * given their block durations and number of available working days.
+ * Default hard cap is `targetHardCap` (7 periods/day). Only exceeds `targetHardCap`
+ * when the teacher's block sizes strictly cannot bin-pack into `availableDaysCount` days
+ * at `targetHardCap` (e.g., 17 blocks of 2 periods = 34w requires 8w on 2 days because 5*floor(7/2)=15 < 17).
+ */
+export function getTeacherMinFeasibleDailyCap(
+  blockDurations: number[],
+  availableDaysCount: number,
+  targetHardCap = 7
+): number {
+  const daysCount = Math.max(1, availableDaysCount);
+  if (blockDurations.length === 0) return targetHardCap;
+
+  const sorted = [...blockDurations].sort((a, b) => b - a);
+  const totalPeriods = sorted.reduce((acc, d) => acc + d, 0);
+  const maxBlock = sorted[0] || 1;
+  const startCap = Math.max(targetHardCap, maxBlock, Math.ceil(totalPeriods / daysCount));
+
+  const canPack = (cap: number): boolean => {
+    // Fast First-Fit Decreasing check
+    const ffdBins = new Array(daysCount).fill(0);
+    let ffdOk = true;
+    for (const dur of sorted) {
+      let placed = false;
+      for (let i = 0; i < daysCount; i++) {
+        if (ffdBins[i] + dur <= cap) {
+          ffdBins[i] += dur;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        ffdOk = false;
+        break;
+      }
+    }
+    if (ffdOk) return true;
+
+    // Exact bounded DFS fallback
+    let nodes = 0;
+    const bins = new Array(daysCount).fill(0);
+    const dfs = (idx: number): boolean => {
+      if (idx === sorted.length) return true;
+      if (++nodes > 400) return false;
+      const dur = sorted[idx];
+      const triedLoads = new Set<number>();
+      for (let i = 0; i < daysCount; i++) {
+        if (bins[i] + dur <= cap && !triedLoads.has(bins[i])) {
+          triedLoads.add(bins[i]);
+          bins[i] += dur;
+          if (dfs(idx + 1)) return true;
+          bins[i] -= dur;
+        }
+      }
+      return false;
+    };
+    return dfs(0);
+  };
+
+  for (let cap = startCap; cap <= 12; cap++) {
+    if (canPack(cap)) return cap;
+  }
+  return Math.max(startCap, 12);
 }
 
 /**
@@ -323,18 +413,28 @@ export function getTeacherContinuousMinutesWithCandidate(
   return target ? target.end - target.start : cEnd - cStart;
 }
 
+export const TEACHER_MIN_REST_MINUTES = 30;
+export const TEACHER_HARD_MAX_CONSECUTIVE_PERIODS = 4;
+export const TEACHER_TARGET_MAX_CONSECUTIVE_PERIODS = 3;
+export const TEACHER_HARD_MAX_DAILY_PERIODS = 7;
+export const TEACHER_TARGET_MAX_DAILY_PERIODS = 6;
+
 export interface TeacherConsecutiveCandidateStats {
   sameClassConsecutivePeriods: number;
   diffClassConsecutivePeriods: number;
+  totalConsecutivePeriods: number;
+  dayTotalPeriodsBefore: number;
+  dayTotalPeriodsAfter: number;
 }
 
 /**
- * Calculates both:
- * 1) `sameClassConsecutivePeriods`: Max consecutive periods taught by `teacherId` in `candClassId` on `day`,
- *    checking BOTH continuous real clock time AND sequential teaching period slots (`teachingPeriods`) in that class
- *    across same or different subjects.
+ * Calculates:
+ * 1) `sameClassConsecutivePeriods`: Max consecutive periods taught by `teacherId` in `candClassId` on `day`.
  * 2) `diffClassConsecutivePeriods`: Max consecutive periods taught by `teacherId` across different classes
- *    in a continuous clock-time chain on `day`.
+ *    without a minimum 1-period (30-minute) rest gap on `day`.
+ * 3) `totalConsecutivePeriods`: Overall max consecutive teaching periods taught by `teacherId` across ANY
+ *    class(es) without at least 1 period (30 min) rest on `day`.
+ * 4) `dayTotalPeriodsBefore` / `dayTotalPeriodsAfter`: Total unique teaching periods for `teacherId` on `day`.
  */
 export function getTeacherConsecutiveWithCandidate(
   scheduledItems: ScheduledItem[],
@@ -366,12 +466,18 @@ export function getTeacherConsecutiveWithCandidate(
     teacherId
   ).filter((item) => item.day === day);
 
+  const dayTotalPeriodsBefore = uniqueTeacherDayItems.reduce(
+    (sum, item) => sum + item.duration,
+    0
+  );
+  const dayTotalPeriodsAfter = dayTotalPeriodsBefore + candDuration;
+
   // 1. Same-Class Consecutive Periods across EVERY class in candClassList
   let sameClassConsecutivePeriods = candDuration;
 
   for (const targetClsId of candClassList) {
-    const sameClassIntervals: { start: number; end: number }[] = [
-      { start: cStart, end: cEnd },
+    const sameClassIntervals: { start: number; end: number; duration: number }[] = [
+      { start: cStart, end: cEnd, duration: candDuration },
     ];
     const occupiedPeriodCodes = new Set<string>(
       targetClsId === candClassId ? candPeriodCodes : []
@@ -396,6 +502,7 @@ export function getTeacherConsecutiveWithCandidate(
       sameClassIntervals.push({
         start: timeToMinutes(item.startTime),
         end: timeToMinutes(item.endTime),
+        duration: item.duration,
       });
       for (const code of item.periodCodes) {
         occupiedPeriodCodes.add(code);
@@ -403,22 +510,24 @@ export function getTeacherConsecutiveWithCandidate(
     }
 
     sameClassIntervals.sort((a, b) => a.start - b.start);
-    const mergedSameClass: { start: number; end: number }[] = [];
+    const mergedSameClass: { start: number; end: number; periods: number }[] = [];
     for (const iv of sameClassIntervals) {
       if (mergedSameClass.length === 0) {
-        mergedSameClass.push({ ...iv });
+        mergedSameClass.push({ start: iv.start, end: iv.end, periods: iv.duration });
       } else {
         const last = mergedSameClass[mergedSameClass.length - 1];
-        if (iv.start <= last.end) {
+        if (iv.start - last.end < TEACHER_MIN_REST_MINUTES) {
           last.end = Math.max(last.end, iv.end);
+          last.periods += iv.duration;
         } else {
-          mergedSameClass.push({ ...iv });
+          mergedSameClass.push({ start: iv.start, end: iv.end, periods: iv.duration });
         }
       }
     }
     for (const m of mergedSameClass) {
-      const p = Math.round((m.end - m.start) / 30);
-      if (p > sameClassConsecutivePeriods) sameClassConsecutivePeriods = p;
+      if (m.periods > sameClassConsecutivePeriods) {
+        sameClassConsecutivePeriods = m.periods;
+      }
     }
 
     if (schoolClass) {
@@ -439,9 +548,14 @@ export function getTeacherConsecutiveWithCandidate(
     }
   }
 
-  // 2. Continuous clock-time chains across different class groups on the same day
-  const allDayItems: { start: number; end: number; groupKey: string }[] = [
-    { start: cStart, end: cEnd, groupKey: candGroupKey },
+  // 2. Continuous teaching chains across ALL classes on the same day requiring >= 1 period (30 min) rest
+  const allDayItems: {
+    start: number;
+    end: number;
+    duration: number;
+    groupKey: string;
+  }[] = [
+    { start: cStart, end: cEnd, duration: candDuration, groupKey: candGroupKey },
   ];
   for (const item of uniqueTeacherDayItems) {
     const itemClasses = getScheduledItemClassIds(item);
@@ -449,28 +563,37 @@ export function getTeacherConsecutiveWithCandidate(
     allDayItems.push({
       start: timeToMinutes(item.startTime),
       end: timeToMinutes(item.endTime),
+      duration: item.duration,
       groupKey,
     });
   }
 
   allDayItems.sort((a, b) => a.start - b.start);
-  const chains: { start: number; end: number; groupKeys: Set<string> }[] = [];
+  const chains: {
+    start: number;
+    end: number;
+    periods: number;
+    groupKeys: Set<string>;
+  }[] = [];
   for (const iv of allDayItems) {
     if (chains.length === 0) {
       chains.push({
         start: iv.start,
         end: iv.end,
+        periods: iv.duration,
         groupKeys: new Set([iv.groupKey]),
       });
     } else {
       const last = chains[chains.length - 1];
-      if (iv.start <= last.end) {
+      if (iv.start - last.end < TEACHER_MIN_REST_MINUTES) {
         last.end = Math.max(last.end, iv.end);
+        last.periods += iv.duration;
         last.groupKeys.add(iv.groupKey);
       } else {
         chains.push({
           start: iv.start,
           end: iv.end,
+          periods: iv.duration,
           groupKeys: new Set([iv.groupKey]),
         });
       }
@@ -478,11 +601,14 @@ export function getTeacherConsecutiveWithCandidate(
   }
 
   let diffClassConsecutivePeriods = 0;
+  let totalConsecutivePeriods = sameClassConsecutivePeriods;
   for (const chain of chains) {
-    const chainPeriods = Math.round((chain.end - chain.start) / 30);
+    if (chain.periods > totalConsecutivePeriods) {
+      totalConsecutivePeriods = chain.periods;
+    }
     if (chain.groupKeys.size > 1) {
-      if (chainPeriods > diffClassConsecutivePeriods) {
-        diffClassConsecutivePeriods = chainPeriods;
+      if (chain.periods > diffClassConsecutivePeriods) {
+        diffClassConsecutivePeriods = chain.periods;
       }
     }
   }
@@ -490,6 +616,9 @@ export function getTeacherConsecutiveWithCandidate(
   return {
     sameClassConsecutivePeriods,
     diffClassConsecutivePeriods,
+    totalConsecutivePeriods,
+    dayTotalPeriodsBefore,
+    dayTotalPeriodsAfter,
   };
 }
 
@@ -507,6 +636,16 @@ export interface TeacherConsecutiveAudit {
     classShortNames: string[];
     periods: number;
   };
+  maxConsecutivePeriods: number;
+  maxConsecutiveDetail?: {
+    day: DayKey;
+    classShortNames: string[];
+    periods: number;
+  };
+  maxDailyPeriods: number;
+  minDailyPeriods: number;
+  dailyPeriodsByDay: Record<DayKey, number>;
+  zeroLessonDays: DayKey[];
 }
 
 export interface TimetableQualitySummary {
@@ -514,15 +653,20 @@ export interface TimetableQualitySummary {
   teachersWithSameClass3Plus: number;
   teachersWithDiffClass4Plus: number;
   teachersWithDiffClass3: number;
+  teachersWithConsecutive5Plus: number;
+  teachersWithConsecutive4: number;
+  teachersWithDailyOver7: number;
+  teachersWithDaily7: number;
+  teachersWithZeroLessonDay: number;
   totalConsecutivePenalty: number;
 }
 
 /**
- * Evaluates all teachers' consecutive teaching periods across the week:
- * - `sameClassConsecutivePeriods`: Max consecutive periods in the same class on the same day
- *   (checking both clock time and teaching slot sequence, across same or different subjects).
- * - `diffClassConsecutivePeriods`: Max consecutive periods in a continuous clock-time chain
- *   spanning multiple different classes on the same day (joined-class sessions count as 1 session).
+ * Evaluates all teachers' consecutive teaching periods & daily load distribution across the week:
+ * - `maxConsecutivePeriods`: Max consecutive periods without at least 1 period (30 min) rest (HARD max 4, target <= 3).
+ * - `sameClassConsecutivePeriods`: Max consecutive periods in the same class on the same day (target < 3).
+ * - `diffClassConsecutivePeriods`: Max consecutive periods spanning multiple different classes on the same day.
+ * - `maxDailyPeriods` / `minDailyPeriods`: Daily periods per teacher (target <= 6, max 7; min 1/day).
  */
 export function evaluateTimetableQuality(
   scheduledItems: ScheduledItem[],
@@ -536,6 +680,11 @@ export function evaluateTimetableQuality(
   let teachersWithSameClass3Plus = 0;
   let teachersWithDiffClass4Plus = 0;
   let teachersWithDiffClass3 = 0;
+  let teachersWithConsecutive5Plus = 0;
+  let teachersWithConsecutive4 = 0;
+  let teachersWithDailyOver7 = 0;
+  let teachersWithDaily7 = 0;
+  let teachersWithZeroLessonDay = 0;
   let totalConsecutivePenalty = 0;
 
   for (const teacher of teachers) {
@@ -543,53 +692,75 @@ export function evaluateTimetableQuality(
     let sameClassMaxDetail: TeacherConsecutiveAudit['sameClassMaxDetail'];
     let maxDiffClass = 0;
     let diffClassMaxDetail: TeacherConsecutiveAudit['diffClassMaxDetail'];
+    let maxConsecutive = 0;
+    let maxConsecutiveDetail: TeacherConsecutiveAudit['maxConsecutiveDetail'];
 
     const tAllItems = scheduledItems.filter((i) =>
       i.teacherIds.includes(teacher.id)
     );
     const tUniqueSessions = getUniqueTeacherSessions(scheduledItems, teacher.id);
+    const availableDays = getTeacherAvailableDays(teacher, tahapConfigs, classes);
+    const dailyPeriodsByDay: Record<DayKey, number> = {
+      ISNIN: 0,
+      SELASA: 0,
+      RABU: 0,
+      KHAMIS: 0,
+      JUMAAT: 0,
+    };
+
+    let maxDaily = 0;
+    let minDaily = Infinity;
+    const zeroLessonDays: DayKey[] = [];
 
     for (const dayObj of DAYS) {
       const day = dayObj.key;
       const dayAllItems = tAllItems.filter((i) => i.day === day);
       const dayUniqueItems = tUniqueSessions.filter((i) => i.day === day);
+      const dayPeriods = dayUniqueItems.reduce((sum, i) => sum + i.duration, 0);
+      dailyPeriodsByDay[day] = dayPeriods;
+
+      if (dayPeriods > maxDaily) maxDaily = dayPeriods;
+      if (availableDays.includes(day)) {
+        if (dayPeriods < minDaily) minDaily = dayPeriods;
+        if (dayPeriods === 0) zeroLessonDays.push(day);
+      }
+
       if (dayAllItems.length === 0) continue;
 
-      // 1. Check Same-Class Consecutive Periods (clock time + teaching slot sequence)
+      // 1. Check Same-Class Consecutive Periods (clock time with <30m rest + teaching slot sequence)
       const dayClassIds = Array.from(new Set(dayAllItems.map((i) => i.classId)));
       for (const cId of dayClassIds) {
         const cls = classMap.get(cId);
         const clsItems = dayAllItems.filter((i) => i.classId === cId);
 
-        // Clock-time chain in `cId`
         const intervals = clsItems
           .map((i) => ({
             start: timeToMinutes(i.startTime),
             end: timeToMinutes(i.endTime),
+            duration: i.duration,
           }))
           .sort((a, b) => a.start - b.start);
 
-        const merged: { start: number; end: number }[] = [];
+        const merged: { start: number; end: number; periods: number }[] = [];
         for (const iv of intervals) {
           if (merged.length === 0) {
-            merged.push({ ...iv });
+            merged.push({ start: iv.start, end: iv.end, periods: iv.duration });
           } else {
             const last = merged[merged.length - 1];
-            if (iv.start <= last.end) {
+            if (iv.start - last.end < TEACHER_MIN_REST_MINUTES) {
               last.end = Math.max(last.end, iv.end);
+              last.periods += iv.duration;
             } else {
-              merged.push({ ...iv });
+              merged.push({ start: iv.start, end: iv.end, periods: iv.duration });
             }
           }
         }
 
         let clockMax = 0;
         for (const m of merged) {
-          const p = Math.round((m.end - m.start) / 30);
-          if (p > clockMax) clockMax = p;
+          if (m.periods > clockMax) clockMax = m.periods;
         }
 
-        // Teaching slot sequence in `cId`
         let slotMax = 0;
         if (cls) {
           const occupiedCodes = new Set<string>();
@@ -621,7 +792,7 @@ export function evaluateTimetableQuality(
         }
       }
 
-      // 2. Check Different-Class Consecutive Periods (clock-time chains across > 1 class group)
+      // 2. Check Continuous Teaching Chains across ALL classes (requiring >= 1 period / 30 min rest)
       const sortedDay = dayUniqueItems
         .map((i) => {
           const cIds = getScheduledItemClassIds(i);
@@ -631,6 +802,7 @@ export function evaluateTimetableQuality(
           return {
             start: timeToMinutes(i.startTime),
             end: timeToMinutes(i.endTime),
+            duration: i.duration,
             groupKey: [...cIds].sort().join('+'),
             label,
           };
@@ -640,6 +812,7 @@ export function evaluateTimetableQuality(
       const chains: {
         start: number;
         end: number;
+        periods: number;
         groupKeys: string[];
         labels: string[];
       }[] = [];
@@ -649,13 +822,15 @@ export function evaluateTimetableQuality(
           chains.push({
             start: iv.start,
             end: iv.end,
+            periods: iv.duration,
             groupKeys: [iv.groupKey],
             labels: [iv.label],
           });
         } else {
           const last = chains[chains.length - 1];
-          if (iv.start <= last.end) {
+          if (iv.start - last.end < TEACHER_MIN_REST_MINUTES) {
             last.end = Math.max(last.end, iv.end);
+            last.periods += iv.duration;
             if (!last.groupKeys.includes(iv.groupKey)) {
               last.groupKeys.push(iv.groupKey);
               last.labels.push(iv.label);
@@ -664,6 +839,7 @@ export function evaluateTimetableQuality(
             chains.push({
               start: iv.start,
               end: iv.end,
+              periods: iv.duration,
               groupKeys: [iv.groupKey],
               labels: [iv.label],
             });
@@ -672,33 +848,85 @@ export function evaluateTimetableQuality(
       }
 
       for (const ch of chains) {
+        if (ch.periods > maxConsecutive) {
+          maxConsecutive = ch.periods;
+          maxConsecutiveDetail = {
+            day,
+            classShortNames: ch.labels,
+            periods: ch.periods,
+          };
+        }
         if (ch.groupKeys.length > 1) {
-          const periods = Math.round((ch.end - ch.start) / 30);
-          if (periods > maxDiffClass) {
-            maxDiffClass = periods;
+          if (ch.periods > maxDiffClass) {
+            maxDiffClass = ch.periods;
             diffClassMaxDetail = {
               day,
               classShortNames: ch.labels,
-              periods,
+              periods: ch.periods,
             };
           }
         }
       }
     }
 
+    if (maxSameClass > maxConsecutive) {
+      maxConsecutive = maxSameClass;
+      if (sameClassMaxDetail) {
+        maxConsecutiveDetail = {
+          day: sameClassMaxDetail.day,
+          classShortNames: [sameClassMaxDetail.classShortName],
+          periods: sameClassMaxDetail.periods,
+        };
+      }
+    }
+
+    const resolvedMinDaily = minDaily === Infinity ? 0 : minDaily;
+    const expectsEveryAvailableDay =
+      tUniqueSessions.length >= availableDays.length;
+
+    if (maxConsecutive >= 5) {
+      teachersWithConsecutive5Plus += 1;
+      totalConsecutivePenalty += (maxConsecutive - 4) * 50000;
+    } else if (maxConsecutive === 4) {
+      teachersWithConsecutive4 += 1;
+      totalConsecutivePenalty += 900;
+    }
+
+    if (maxDaily > TEACHER_HARD_MAX_DAILY_PERIODS) {
+      teachersWithDailyOver7 += 1;
+      totalConsecutivePenalty +=
+        (maxDaily - TEACHER_HARD_MAX_DAILY_PERIODS) * 15000;
+    } else if (maxDaily === TEACHER_HARD_MAX_DAILY_PERIODS) {
+      teachersWithDaily7 += 1;
+      totalConsecutivePenalty += 450;
+    }
+    // Also penalize every individual day > 6 so load spreads as <= 6 whenever possible
+    for (const dayObj of DAYS) {
+      const dp = dailyPeriodsByDay[dayObj.key];
+      if (dp > TEACHER_TARGET_MAX_DAILY_PERIODS) {
+        totalConsecutivePenalty +=
+          (dp - TEACHER_TARGET_MAX_DAILY_PERIODS) * 350;
+      }
+    }
+
+    if (expectsEveryAvailableDay && zeroLessonDays.length > 0) {
+      teachersWithZeroLessonDay += 1;
+      totalConsecutivePenalty += zeroLessonDays.length * 12000;
+    }
+
     if (maxSameClass >= 3) {
       teachersWithSameClass3Plus += 1;
-      totalConsecutivePenalty += (maxSameClass - 2) * 10000;
+      totalConsecutivePenalty += (maxSameClass - 2) * 8000;
     }
     if (maxDiffClass >= 4) {
       teachersWithDiffClass4Plus += 1;
-      totalConsecutivePenalty += (maxDiffClass - 3) * 8000;
+      totalConsecutivePenalty += (maxDiffClass - 3) * 1200;
     } else if (maxDiffClass === 3) {
       teachersWithDiffClass3 += 1;
-      totalConsecutivePenalty += 300;
+      totalConsecutivePenalty += 120;
     }
 
-    totalConsecutivePenalty += maxSameClass * 15 + maxDiffClass * 20;
+    totalConsecutivePenalty += maxConsecutive * 25 + maxSameClass * 15 + maxDiffClass * 15;
 
     teacherAudits.set(teacher.id, {
       teacherId: teacher.id,
@@ -706,6 +934,12 @@ export function evaluateTimetableQuality(
       sameClassMaxDetail,
       diffClassConsecutivePeriods: maxDiffClass,
       diffClassMaxDetail,
+      maxConsecutivePeriods: maxConsecutive,
+      maxConsecutiveDetail,
+      maxDailyPeriods: maxDaily,
+      minDailyPeriods: resolvedMinDaily,
+      dailyPeriodsByDay,
+      zeroLessonDays: expectsEveryAvailableDay ? zeroLessonDays : [],
     });
   }
 
@@ -714,6 +948,11 @@ export function evaluateTimetableQuality(
     teachersWithSameClass3Plus,
     teachersWithDiffClass4Plus,
     teachersWithDiffClass3,
+    teachersWithConsecutive5Plus,
+    teachersWithConsecutive4,
+    teachersWithDailyOver7,
+    teachersWithDaily7,
+    teachersWithZeroLessonDay,
     totalConsecutivePenalty,
   };
 }
@@ -1177,6 +1416,30 @@ export function validateTimetable(
     }
   }
 
+  // 4. Check HARD Teacher Consecutive Limit: maximum 4 consecutive periods allowed (min 1 period rest required)
+  const qualityCheck = evaluateTimetableQuality(
+    scheduledItems,
+    teachers,
+    classes,
+    tahapConfigs
+  );
+  for (const teacher of teachers) {
+    const audit = qualityCheck.teacherAudits.get(teacher.id);
+    if (
+      audit &&
+      audit.maxConsecutivePeriods > TEACHER_HARD_MAX_CONSECUTIVE_PERIODS
+    ) {
+      const detail = audit.maxConsecutiveDetail;
+      conflicts.push({
+        id: `teacher_consec_${teacher.id}_${detail?.day || 'ALL'}`,
+        type: 'TEACHER_CONSECUTIVE_LIMIT',
+        day: detail?.day,
+        teacherId: teacher.id,
+        message: `Had Masa Berterusan Guru ${teacher.shortName} Dilanggar${detail ? ` pada ${detail.day} (${detail.classShortNames.join('→')})` : ''}: ${audit.maxConsecutivePeriods} masa berterusan tanpa rehat 1 waktu (maksimum 4 masa berterusan sahaja dibenarkan).`,
+      });
+    }
+  }
+
   return conflicts;
 }
 
@@ -1449,6 +1712,26 @@ function runSingleSolverAttempt(
       total += c.blocks.reduce((a, b) => a + b, 0);
     }
     classRequiredPeriods.set(cls.id, total);
+  }
+
+  // Precompute each teacher's mathematically feasible max periods/day (default HARD 7, only >7 if block sizes cannot pack into 7/day)
+  const teacherFeasibleDailyCap = new Map<string, number>();
+  for (const t of teachers) {
+    const tBlockDurations: number[] = [];
+    for (const card of lessonCards) {
+      if (card.teacherIds.includes(t.id)) {
+        tBlockDurations.push(...card.blocks);
+      }
+    }
+    const availDays = getTeacherAvailableDays(t, tahapConfigs, classes);
+    teacherFeasibleDailyCap.set(
+      t.id,
+      getTeacherMinFeasibleDailyCap(
+        tBlockDurations,
+        availDays.length,
+        TEACHER_HARD_MAX_DAILY_PERIODS
+      )
+    );
   }
 
   // Group lessonCards into schedulable block bundles.
@@ -1860,29 +2143,45 @@ function runSingleSolverAttempt(
         );
         if (teacherBusy) return false;
 
-        if (!relaxConsecutiveLimits) {
-          const consec = getTeacherConsecutiveWithCandidate(
-            scheduled,
-            classes,
-            tahapConfigs,
-            tId,
-            day,
-            primaryCid,
-            primaryWin.startTime,
-            primaryWin.endTime,
-            primaryWin.periodCodes,
-            bundle.duration,
-            undefined,
-            cardClassIds
-          );
+        const consec = getTeacherConsecutiveWithCandidate(
+          scheduled,
+          classes,
+          tahapConfigs,
+          tId,
+          day,
+          primaryCid,
+          primaryWin.startTime,
+          primaryWin.endTime,
+          primaryWin.periodCodes,
+          bundle.duration,
+          undefined,
+          cardClassIds
+        );
 
-          // Block 3+ consecutive periods in the same class (< 3 waktu)
+        // HARD RULE (NEVER RELAXED): Maximum 4 consecutive periods with min 1 period rest
+        if (consec.totalConsecutivePeriods > TEACHER_HARD_MAX_CONSECUTIVE_PERIODS) {
+          return false;
+        }
+
+        // HARD RULE (NEVER RELAXED): Maximum 7 periods/day per teacher (or min feasible cap if block sizes require 8)
+        const maxDailyCap =
+          teacherFeasibleDailyCap.get(tId) ?? TEACHER_HARD_MAX_DAILY_PERIODS;
+        if (consec.dayTotalPeriodsAfter > maxDailyCap) {
+          return false;
+        }
+
+        if (!relaxConsecutiveLimits) {
+          // Soft/strict pass preferences: target <= 3 consecutive overall, < 3 same class, <= 6 periods/day
           if (consec.sameClassConsecutivePeriods >= 3) {
             return false;
           }
-
-          // Block 4+ consecutive periods across different classes (< 4 waktu)
-          if (consec.diffClassConsecutivePeriods >= 4) {
+          if (
+            consec.totalConsecutivePeriods >
+            TEACHER_TARGET_MAX_CONSECUTIVE_PERIODS
+          ) {
+            return false;
+          }
+          if (consec.dayTotalPeriodsAfter > TEACHER_TARGET_MAX_DAILY_PERIODS) {
             return false;
           }
         }
@@ -2074,7 +2373,7 @@ function runSingleSolverAttempt(
             }
           }
 
-          // Penalize consecutive teaching periods across classes and within the same class
+          // Score teacher rest, consecutive target (<=3 preferred, max 4), daily load (<=6 preferred, max 7), and min 1 lesson/day
           let teacherRestPenalty = 0;
           for (const card of bundle.cards) {
             const cardClassIds = getCardClassIds(card);
@@ -2094,6 +2393,20 @@ function runSingleSolverAttempt(
                 cardClassIds
               );
 
+              if (consec.dayTotalPeriodsBefore === 0) {
+                // Strong reward to ensure every teacher has at least 1 lesson per day
+                teacherRestPenalty -= 850;
+              }
+              if (consec.dayTotalPeriodsAfter > TEACHER_HARD_MAX_DAILY_PERIODS) {
+                teacherRestPenalty += 5000;
+              } else if (
+                consec.dayTotalPeriodsAfter > TEACHER_TARGET_MAX_DAILY_PERIODS
+              ) {
+                teacherRestPenalty += 1800;
+              } else if (consec.dayTotalPeriodsAfter >= 5) {
+                teacherRestPenalty += (consec.dayTotalPeriodsAfter - 4) * 60;
+              }
+
               if (consec.sameClassConsecutivePeriods >= 3) {
                 teacherRestPenalty += 8000;
               } else if (
@@ -2103,12 +2416,12 @@ function runSingleSolverAttempt(
                 teacherRestPenalty += 480;
               }
 
-              if (consec.diffClassConsecutivePeriods >= 4) {
-                teacherRestPenalty += 6500;
-              } else if (consec.diffClassConsecutivePeriods === 3) {
-                teacherRestPenalty += 1450;
+              if (consec.totalConsecutivePeriods >= 4) {
+                teacherRestPenalty += 2800;
+              } else if (consec.totalConsecutivePeriods === 3) {
+                teacherRestPenalty += 450;
               } else if (consec.diffClassConsecutivePeriods === 2) {
-                teacherRestPenalty += 320;
+                teacherRestPenalty += 120;
               }
             }
           }
@@ -2159,7 +2472,8 @@ function runSingleSolverAttempt(
     bundle: SchedulableBundle,
     _schoolClass: SchoolClass,
     windows: ClassWindow[],
-    allowSameDay: boolean
+    allowSameDay: boolean,
+    relaxConsecutiveLimits = false
   ): boolean => {
     const bundleClassIdSet = new Set(bundle.classIds);
 
@@ -2192,7 +2506,15 @@ function runSingleSolverAttempt(
             }
           }
 
-          if (canPlaceBundle(bundle, day, win, allowSameDay)) {
+          if (
+            canPlaceBundle(
+              bundle,
+              day,
+              win,
+              allowSameDay,
+              relaxConsecutiveLimits
+            )
+          ) {
             commitBundle(bundle, day, win, false);
 
             let allBlockersRelocated = true;
@@ -2230,7 +2552,8 @@ function runSingleSolverAttempt(
                         blockerBundle,
                         altDayObj.key,
                         altWin,
-                        allowSameForBlocker
+                        allowSameForBlocker,
+                        relaxConsecutiveLimits
                       )
                     ) {
                       scheduled.push({
@@ -2272,7 +2595,8 @@ function runSingleSolverAttempt(
     bundle: SchedulableBundle,
     _schoolClass: SchoolClass,
     windows: ClassWindow[],
-    allowSameDay: boolean
+    allowSameDay: boolean,
+    relaxConsecutiveLimits = false
   ): boolean => {
     for (const dayObj of DAYS) {
       const day = dayObj.key;
@@ -2391,7 +2715,15 @@ function runSingleSolverAttempt(
           const idx = scheduled.findIndex((s) => s.id === tBlocker.id);
           scheduled.splice(idx, 1);
 
-          if (canPlaceBundle(bundle, day, win, allowSameDay)) {
+          if (
+            canPlaceBundle(
+              bundle,
+              day,
+              win,
+              allowSameDay,
+              relaxConsecutiveLimits
+            )
+          ) {
             commitBundle(bundle, day, win, false);
 
             const otherBundle: SchedulableBundle = {
@@ -2418,7 +2750,8 @@ function runSingleSolverAttempt(
                       otherBundle,
                       altDayObj.key,
                       altWin,
-                      allowSameForOther
+                      allowSameForOther,
+                      relaxConsecutiveLimits
                     )
                   ) {
                     scheduled.push({
@@ -2497,12 +2830,24 @@ function runSingleSolverAttempt(
       placed = tryCrossClassSwap(bundle, schoolClass, windows, true);
     }
 
-    // 4. Emergency Fallback (only if a tight seed cannot place without relaxing consecutive limits)
+    // 4. Soft-Relaxed Fallback (relaxes soft <=3 consecutive / <=6 daily up to HARD <=4 consecutive / <=7 daily)
     if (!placed) {
       placed = tryDirectPlacement(bundle, windows, false, true);
     }
     if (!placed) {
       placed = tryDirectPlacement(bundle, windows, true, true);
+    }
+    if (!placed) {
+      placed = trySameClassSwap(bundle, schoolClass, windows, false, true);
+    }
+    if (!placed) {
+      placed = tryCrossClassSwap(bundle, schoolClass, windows, false, true);
+    }
+    if (!placed) {
+      placed = trySameClassSwap(bundle, schoolClass, windows, true, true);
+    }
+    if (!placed) {
+      placed = tryCrossClassSwap(bundle, schoolClass, windows, true, true);
     }
   }
 
@@ -2548,6 +2893,31 @@ export function generateCompleteTimetable(
       return candConflicts.length < currConflicts.length;
     }
     if (
+      candQuality.teachersWithConsecutive5Plus !==
+      currQuality.teachersWithConsecutive5Plus
+    ) {
+      return (
+        candQuality.teachersWithConsecutive5Plus <
+        currQuality.teachersWithConsecutive5Plus
+      );
+    }
+    if (
+      candQuality.teachersWithZeroLessonDay !==
+      currQuality.teachersWithZeroLessonDay
+    ) {
+      return (
+        candQuality.teachersWithZeroLessonDay <
+        currQuality.teachersWithZeroLessonDay
+      );
+    }
+    if (
+      candQuality.teachersWithDailyOver7 !== currQuality.teachersWithDailyOver7
+    ) {
+      return (
+        candQuality.teachersWithDailyOver7 < currQuality.teachersWithDailyOver7
+      );
+    }
+    if (
       candQuality.teachersWithSameClass3Plus !==
       currQuality.teachersWithSameClass3Plus
     ) {
@@ -2557,20 +2927,16 @@ export function generateCompleteTimetable(
       );
     }
     if (
-      candQuality.teachersWithDiffClass4Plus !==
-      currQuality.teachersWithDiffClass4Plus
+      candQuality.teachersWithConsecutive4 !==
+      currQuality.teachersWithConsecutive4
     ) {
       return (
-        candQuality.teachersWithDiffClass4Plus <
-        currQuality.teachersWithDiffClass4Plus
+        candQuality.teachersWithConsecutive4 <
+        currQuality.teachersWithConsecutive4
       );
     }
-    if (
-      candQuality.teachersWithDiffClass3 !== currQuality.teachersWithDiffClass3
-    ) {
-      return (
-        candQuality.teachersWithDiffClass3 < currQuality.teachersWithDiffClass3
-      );
+    if (candQuality.teachersWithDaily7 !== currQuality.teachersWithDaily7) {
+      return candQuality.teachersWithDaily7 < currQuality.teachersWithDaily7;
     }
     return (
       candQuality.totalConsecutivePenalty < currQuality.totalConsecutivePenalty
@@ -2625,9 +2991,11 @@ export function generateCompleteTimetable(
     if (
       bestConflicts.length === 0 &&
       bestQuality &&
+      bestQuality.teachersWithConsecutive5Plus === 0 &&
+      bestQuality.teachersWithZeroLessonDay === 0 &&
       bestQuality.teachersWithSameClass3Plus === 0 &&
-      bestQuality.teachersWithDiffClass4Plus === 0 &&
-      bestQuality.teachersWithDiffClass3 === 0
+      bestQuality.teachersWithConsecutive4 === 0 &&
+      bestQuality.teachersWithDaily7 === 0
     ) {
       break;
     }

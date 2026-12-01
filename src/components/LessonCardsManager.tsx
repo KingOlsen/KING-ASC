@@ -524,20 +524,12 @@ export const LessonCardsManager: React.FC<LessonCardsManagerProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onGenerateTimetable}
-            className="px-4 py-2.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer shadow-xs"
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>Jana Semula Semua Jadual (0 Pertindihan)</span>
-          </button>
         </div>
       </div>
 
       {/* Live Overlap Audit Alert Banner */}
       {conflicts.length === 0 ? (
-        <div className="bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-emerald-900 dark:text-emerald-200">
+        <div className="hidden bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded-xl px-4 py-3 items-center justify-between gap-3 text-xs text-emerald-900 dark:text-emerald-200">
           <div className="flex items-center gap-2.5">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>
@@ -546,7 +538,7 @@ export const LessonCardsManager: React.FC<LessonCardsManagerProps> = ({
           </div>
         </div>
       ) : (
-        <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl p-4 space-y-2.5">
+        <div className="hidden bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs font-extrabold text-rose-800 dark:text-rose-200 uppercase tracking-wide">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />

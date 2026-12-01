@@ -172,15 +172,6 @@ export const ClassTimetableView: React.FC<ClassTimetableViewProps> = ({
 
             <button
               type="button"
-              onClick={handleTriggerGenerate}
-              className="no-print px-3.5 py-2.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Jana Jadual &amp; Kemaskini Guru</span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => onOpenLessonCardsForClass(schoolClass.id)}
               className="no-print px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >

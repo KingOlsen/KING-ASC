@@ -18,6 +18,25 @@
   }
 }
 
+@keyframes progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.animate-progress-shimmer {
+  animation: progress-shimmer 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-progress-shimmer {
+    animation: none;
+  }
+}
+
 @media print {
   .no-print {
     display: none !important;

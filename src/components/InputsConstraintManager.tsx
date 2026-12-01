@@ -123,7 +123,36 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
   const [sFullName, setSFullName] = useState('');
   const [sColor, setSColor] = useState<SubjectColorKey>('amber');
 
+  const addMinutesToTime = (timeStr: string, minutesToAdd: number): string => {
+    const [hStr, mStr] = timeStr.split(':');
+    const h = Number(hStr);
+    const m = Number(mStr);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return '13:30';
+    const total = h * 60 + m + minutesToAdd;
+    const nextH = Math.floor(total / 60) % 24;
+    const nextM = total % 60;
+    return `${String(nextH).padStart(2, '0')}:${String(nextM).padStart(2, '0')}`;
+  };
+
   const unifiedPeriods = getUnifiedTeacherPeriods(tahapConfigs, classes);
+  const timeOffPeriods: PeriodSlot[] = (() => {
+    const slots = [...unifiedPeriods];
+    const targetCount = Math.max(12, slots.length);
+    while (slots.length < targetCount) {
+      const nextNum = slots.length + 1;
+      const prev = slots[slots.length - 1];
+      const startTime = prev?.endTime || '13:30';
+      const endTime = addMinutesToTime(startTime, 30);
+      slots.push({
+        id: `unified_waktu_${nextNum}`,
+        code: String(nextNum),
+        label: `WAKTU ${nextNum}`,
+        startTime,
+        endTime,
+      });
+    }
+    return slots;
+  })();
 
   // Helper to toggle a TimeOffSlot in a list
   const toggleTimeOffSlot = (
@@ -279,13 +308,18 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
 
   const handleAddPeriodToTahap = () => {
     if (!activeTahapConfig) return;
-    const nextNum = activeTahapConfig.periods.length + 1;
+    const nextNum =
+      activeTahapConfig.periods.filter((p) => !p.isBreak).length + 1;
+    const lastPeriod =
+      activeTahapConfig.periods[activeTahapConfig.periods.length - 1];
+    const startTime = lastPeriod?.endTime || '13:30';
+    const endTime = addMinutesToTime(startTime, 30);
     const newPeriod: PeriodSlot = {
       id: `t${activeTahapConfig.tahap}_${Date.now()}`,
       code: String(nextNum),
       label: `Waktu ${nextNum}`,
-      startTime: '13:00',
-      endTime: '13:30',
+      startTime,
+      endTime,
       isBreak: false,
     };
     onUpdateTahapConfig({
@@ -367,14 +401,6 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onGenerateTimetable}
-            className="px-3.5 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Jana Jadual</span>
-          </button>
         </div>
       </div>
 
@@ -617,7 +643,7 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
                         <th className="p-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800">
                           HARI
                         </th>
-                        {unifiedPeriods.map((p) => (
+                        {timeOffPeriods.map((p) => (
                           <th
                             key={`${p.code}_${p.startTime}`}
                             className="p-1.5 border-r last:border-r-0 border-slate-200 dark:border-slate-800"
@@ -638,7 +664,7 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
                           <td className="p-2 text-left text-xs font-bold text-slate-700 dark:text-slate-200 border-r border-slate-200 dark:border-slate-800">
                             {d.label}
                           </td>
-                          {unifiedPeriods.map((p) => {
+                          {timeOffPeriods.map((p) => {
                             const off = isInTimeOff(
                               d.key,
                               p.startTime,
@@ -1107,7 +1133,7 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
                         <th className="p-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800">
                           HARI
                         </th>
-                        {unifiedPeriods.map((p) => (
+                        {timeOffPeriods.map((p) => (
                           <th
                             key={`${p.code}_${p.startTime}`}
                             className="p-1.5 border-r last:border-r-0 border-slate-200 dark:border-slate-800"
@@ -1128,7 +1154,7 @@ export const InputsConstraintManager: React.FC<InputsConstraintManagerProps> = (
                           <td className="p-2 text-left text-xs font-bold text-slate-700 dark:text-slate-200 border-r border-slate-200 dark:border-slate-800">
                             {d.label}
                           </td>
-                          {unifiedPeriods.map((p) => {
+                          {timeOffPeriods.map((p) => {
                             const off = isInTimeOff(
                               d.key,
                               p.startTime,

@@ -50,6 +50,8 @@ import { TeacherTimetableView } from './components/TeacherTimetableView';
 import { LessonCardsManager } from './components/LessonCardsManager';
 import { InputsConstraintManager } from './components/InputsConstraintManager';
 import { GeneratorAuditView } from './components/GeneratorAuditView';
+import type { AscAppImportBundle } from './ascgeneration/index.ts';
+import type { PemetaanMigratedBundle } from './utils/pemetaanImporter';
 import {
   CheckCircle2,
   Cloud,
@@ -76,6 +78,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('jadual_kelas');
 
   // Core Data States
+  const [schoolName, setSchoolName] = useState<string>(
+    "SK ALL SAINTS', KAMUNTING, PERAK"
+  );
   const [teachers, setTeachers] = useState<Teacher[]>(INITIAL_TEACHERS);
   const [classes, setClasses] = useState<SchoolClass[]>(INITIAL_CLASSES);
   const [subjects, setSubjects] = useState<Subject[]>(INITIAL_SUBJECTS);
@@ -192,47 +197,72 @@ export default function App() {
         const loadedScheduled: ScheduledItem[] = parsed.scheduledItems?.length
           ? parsed.scheduledItems
           : [];
+        if (typeof parsed.schoolName === 'string' && parsed.schoolName.trim()) {
+          setSchoolName(parsed.schoolName.trim());
+        }
+
+        const hasExplicitEmptySchedule =
+          Array.isArray(parsed.scheduledItems) &&
+          parsed.scheduledItems.length === 0;
 
         setTeachers(loadedTeachers);
         setClasses(loadedClasses);
         setSubjects(loadedSubjects);
         setTahapConfigs(loadedTahap);
-
-        const synced = syncScheduledItemsWithInputs(
-          loadedScheduled,
-          loadedCards,
-          loadedClasses,
-          loadedTahap
+        setSelectedClassId((prev) =>
+          loadedClasses.some((c) => c.id === prev)
+            ? prev
+            : loadedClasses[0]?.id || ''
         );
-        const existingConflicts = validateTimetable(
-          synced,
-          loadedCards,
-          loadedTeachers,
-          loadedClasses,
-          loadedSubjects,
-          loadedTahap
+        setSelectedTeacherId((prev) =>
+          loadedTeachers.some((t) => t.id === prev)
+            ? prev
+            : loadedTeachers[0]?.id || ''
         );
 
-        if (existingConflicts.length > 0 || synced.length === 0) {
-          const cleanCards = sanitizeLessonCardsForZeroOverlap(
+        if (hasExplicitEmptySchedule) {
+          setLessonCards(loadedCards);
+          setScheduledItems([]);
+        } else {
+          const synced = syncScheduledItemsWithInputs(
+            loadedScheduled,
             loadedCards,
             loadedClasses,
-            loadedTahap,
-            loadedSubjects
+            loadedTahap
           );
-          setLessonCards(cleanCards);
-          const repaired = generateCompleteTimetable(
-            cleanCards,
+          const existingConflicts = validateTimetable(
+            synced,
+            loadedCards,
             loadedTeachers,
             loadedClasses,
             loadedSubjects,
-            loadedTahap,
-            0
+            loadedTahap
           );
-          setScheduledItems(repaired.items);
-        } else {
-          setLessonCards(loadedCards);
-          setScheduledItems(synced);
+
+          if (
+            (existingConflicts.length > 0 || synced.length === 0) &&
+            loadedCards.length <= 180
+          ) {
+            const cleanCards = sanitizeLessonCardsForZeroOverlap(
+              loadedCards,
+              loadedClasses,
+              loadedTahap,
+              loadedSubjects
+            );
+            setLessonCards(cleanCards);
+            const repaired = generateCompleteTimetable(
+              cleanCards,
+              loadedTeachers,
+              loadedClasses,
+              loadedSubjects,
+              loadedTahap,
+              0
+            );
+            setScheduledItems(repaired.items);
+          } else {
+            setLessonCards(loadedCards);
+            setScheduledItems(synced);
+          }
         }
       }
     } catch {
@@ -242,10 +272,18 @@ export default function App() {
 
   // Save state changes to localStorage
   useEffect(() => {
+    if (
+      teachers.length === 0 &&
+      classes.length === 0 &&
+      subjects.length === 0
+    ) {
+      return;
+    }
     try {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
+          schoolName,
           teachers,
           classes,
           subjects,
@@ -257,7 +295,15 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
-  }, [teachers, classes, subjects, tahapConfigs, lessonCards, scheduledItems]);
+  }, [
+    schoolName,
+    teachers,
+    classes,
+    subjects,
+    tahapConfigs,
+    lessonCards,
+    scheduledItems,
+  ]);
 
   // 1. Track Firebase Auth state for multi-device cloud sync
   useEffect(() => {
@@ -276,6 +322,7 @@ export default function App() {
 
   // Helper to compute deterministic hash of the timetable payload
   const computePayloadHash = (payload: {
+    schoolName?: string;
     teachers: Teacher[];
     classes: SchoolClass[];
     subjects: Subject[];
@@ -285,6 +332,7 @@ export default function App() {
     lastGeneratedAt: string;
   }) =>
     JSON.stringify({
+      sn: payload.schoolName || '',
       t: payload.teachers,
       c: payload.classes,
       s: payload.subjects,
@@ -298,6 +346,7 @@ export default function App() {
   const pushStateToCloud = async (
     targetWorkspaceId = workspaceId,
     customState?: {
+      schoolName?: string;
       teachers: Teacher[];
       classes: SchoolClass[];
       subjects: Subject[];
@@ -306,9 +355,10 @@ export default function App() {
       scheduledItems: ScheduledItem[];
       lastGeneratedAt: string;
     }
-  ) => {
-    if (!auth.currentUser) return;
+  ): Promise<boolean> => {
+    if (!auth.currentUser) return false;
     const stateToSave = customState || {
+      schoolName,
       teachers,
       classes,
       subjects,
@@ -318,14 +368,32 @@ export default function App() {
       lastGeneratedAt,
     };
 
-    const hash = computePayloadHash(stateToSave);
+    if (
+      stateToSave.teachers.length === 0 ||
+      stateToSave.classes.length === 0 ||
+      stateToSave.subjects.length === 0
+    ) {
+      return false;
+    }
+
+    const resolvedSchoolName = (
+      stateToSave.schoolName ||
+      schoolName ||
+      "SK ALL SAINTS', KAMUNTING, PERAK"
+    ).trim();
+
+    const hash = computePayloadHash({
+      ...stateToSave,
+      schoolName: resolvedSchoolName,
+    });
+    const previousSyncedHash = lastSyncedHashRef.current;
     lastSyncedHashRef.current = hash;
     setCloudSyncStatus('syncing');
 
     try {
       await saveTimetableToCloud(targetWorkspaceId, {
         title: 'JADUAL WAKTU PERSEKOLAHAN 2026',
-        schoolName: "SK ALL SAINTS', KAMUNTING, PERAK",
+        schoolName: resolvedSchoolName,
         lastGeneratedAt: stateToSave.lastGeneratedAt,
         isSharedWorkspace: true,
         teachers: stateToSave.teachers,
@@ -337,8 +405,11 @@ export default function App() {
       });
       setCloudSyncStatus('synced');
       setLastCloudSyncedAt(formatCurrentDateTime(new Date()));
+      return true;
     } catch {
+      lastSyncedHashRef.current = previousSyncedHash;
       setCloudSyncStatus('error');
+      return false;
     }
   };
 
@@ -359,6 +430,8 @@ export default function App() {
       (snapshot) => {
         if (snapshot.exists()) {
           const data = snapshot.data();
+          const remoteSchoolName =
+            (data.schoolName as string) || "SK ALL SAINTS', KAMUNTING, PERAK";
           const remoteTeachers = (data.teachers as Teacher[]) || INITIAL_TEACHERS;
           const remoteClasses = (data.classes as SchoolClass[]) || INITIAL_CLASSES;
           const remoteSubjects = (data.subjects as Subject[]) || INITIAL_SUBJECTS;
@@ -372,6 +445,7 @@ export default function App() {
             (data.lastGeneratedAt as string) || formatCurrentDateTime();
 
           const incomingHash = computePayloadHash({
+            schoolName: remoteSchoolName,
             teachers: remoteTeachers,
             classes: remoteClasses,
             subjects: remoteSubjects,
@@ -388,6 +462,7 @@ export default function App() {
           if (incomingHash !== lastSyncedHashRef.current) {
             isApplyingRemoteRef.current = true;
             lastSyncedHashRef.current = incomingHash;
+            setSchoolName(remoteSchoolName);
             setTeachers(remoteTeachers);
             setClasses(remoteClasses);
             setSubjects(remoteSubjects);
@@ -395,6 +470,16 @@ export default function App() {
             setLessonCards(remoteCards);
             setScheduledItems(remoteScheduled);
             setLastGeneratedAt(remoteGenAt);
+            setSelectedClassId((prev) =>
+              remoteClasses.some((c) => c.id === prev)
+                ? prev
+                : remoteClasses[0]?.id || ''
+            );
+            setSelectedTeacherId((prev) =>
+              remoteTeachers.some((t) => t.id === prev)
+                ? prev
+                : remoteTeachers[0]?.id || ''
+            );
             setTimeout(() => {
               isApplyingRemoteRef.current = false;
             }, 150);
@@ -407,6 +492,18 @@ export default function App() {
       },
       (error) => {
         setCloudSyncStatus('error');
+        const msg = error instanceof Error ? error.message : String(error);
+        if (
+          msg.toLowerCase().includes('quota') ||
+          msg.toLowerCase().includes('resource-exhausted') ||
+          msg.includes('RESOURCE_EXHAUSTED')
+        ) {
+          console.warn(
+            'Cloud Sync Firestore quota exceeded; continuing in local mode:',
+            msg
+          );
+          return;
+        }
         handleFirestoreError(error, OperationType.GET, path);
       }
     );
@@ -420,12 +517,16 @@ export default function App() {
       !isAuthReady ||
       !currentUser ||
       !initialCloudLoadCompleteRef.current ||
-      isApplyingRemoteRef.current
+      isApplyingRemoteRef.current ||
+      teachers.length === 0 ||
+      classes.length === 0 ||
+      subjects.length === 0
     ) {
       return;
     }
 
     const currentHash = computePayloadHash({
+      schoolName,
       teachers,
       classes,
       subjects,
@@ -439,6 +540,7 @@ export default function App() {
 
     const timer = setTimeout(() => {
       void pushStateToCloud(workspaceId, {
+        schoolName,
         teachers,
         classes,
         subjects,
@@ -451,6 +553,7 @@ export default function App() {
 
     return () => clearTimeout(timer);
   }, [
+    schoolName,
     teachers,
     classes,
     subjects,
@@ -920,28 +1023,68 @@ export default function App() {
     return { ok: true };
   };
 
-  // Filtered directory lists for the sidebar
-  const filteredClasses = classes.filter((cls) => {
-    if (tahapFilter !== 'ALL' && cls.tahap !== tahapFilter) return false;
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    const cTeacher = teacherMap.get(cls.classTeacherId);
-    return (
-      cls.name.toLowerCase().includes(q) ||
-      cls.shortName.toLowerCase().includes(q) ||
-      (cTeacher && cTeacher.fullName.toLowerCase().includes(q)) ||
-      (cTeacher && cTeacher.shortName.toLowerCase().includes(q))
-    );
+  // Precompute weekly teaching period counts for sidebar sorting (Jumlah Waktu DESC)
+  const classPeriodCountMap = new Map<string, number>();
+  const classSlotTracker = new Map<string, Set<string>>();
+  for (const item of syncedScheduledItems) {
+    let slotSet = classSlotTracker.get(item.classId);
+    if (!slotSet) {
+      slotSet = new Set<string>();
+      classSlotTracker.set(item.classId, slotSet);
+    }
+    for (const code of item.periodCodes) {
+      slotSet.add(`${item.day}_${code}`);
+    }
+  }
+  classSlotTracker.forEach((slotSet, classId) => {
+    classPeriodCountMap.set(classId, slotSet.size);
   });
 
-  const filteredTeachers = teachers.filter((t) => {
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    return (
-      t.fullName.toLowerCase().includes(q) ||
-      t.shortName.toLowerCase().includes(q)
+  const teacherPeriodCountMap = new Map<string, number>();
+  for (const t of teachers) {
+    const tPeriods = getUniqueTeacherSessions(
+      syncedScheduledItems,
+      t.id
+    ).reduce((acc, i) => acc + i.duration, 0);
+    teacherPeriodCountMap.set(t.id, tPeriods);
+  }
+
+  // Filtered directory lists for the sidebar (ordered by Jumlah Waktu DESC)
+  const filteredClasses = classes
+    .filter((cls) => {
+      if (tahapFilter !== 'ALL' && cls.tahap !== tahapFilter) return false;
+      if (!searchQuery.trim()) return true;
+      const q = searchQuery.toLowerCase();
+      const cTeacher = teacherMap.get(cls.classTeacherId);
+      return (
+        cls.name.toLowerCase().includes(q) ||
+        cls.shortName.toLowerCase().includes(q) ||
+        (cTeacher && cTeacher.fullName.toLowerCase().includes(q)) ||
+        (cTeacher && cTeacher.shortName.toLowerCase().includes(q))
+      );
+    })
+    .sort(
+      (a, b) =>
+        (classPeriodCountMap.get(b.id) ?? 0) -
+          (classPeriodCountMap.get(a.id) ?? 0) ||
+        a.shortName.localeCompare(b.shortName)
     );
-  });
+
+  const filteredTeachers = teachers
+    .filter((t) => {
+      if (!searchQuery.trim()) return true;
+      const q = searchQuery.toLowerCase();
+      return (
+        t.fullName.toLowerCase().includes(q) ||
+        t.shortName.toLowerCase().includes(q)
+      );
+    })
+    .sort(
+      (a, b) =>
+        (teacherPeriodCountMap.get(b.id) ?? 0) -
+          (teacherPeriodCountMap.get(a.id) ?? 0) ||
+        a.shortName.localeCompare(b.shortName)
+    );
 
   const activeClass =
     classes.find((c) => c.id === selectedClassId) || classes[0];
@@ -1249,15 +1392,7 @@ export default function App() {
                     selectedClassId === cls.id;
                   const cTeacher = teacherMap.get(cls.classTeacherId);
 
-                  // Unique teaching periods count
-                  const slotSet = new Set<string>();
-                  syncedScheduledItems
-                    .filter((i) => i.classId === cls.id)
-                    .forEach((i) =>
-                      i.periodCodes.forEach((code) =>
-                        slotSet.add(`${i.day}_${code}`)
-                      )
-                    );
+                  const cPeriods = classPeriodCountMap.get(cls.id) ?? 0;
 
                   return (
                     <button
@@ -1286,7 +1421,7 @@ export default function App() {
 
                       <div className="text-right shrink-0">
                         <div className="text-xs font-bold text-slate-800 dark:text-slate-200 font-mono tabular-nums">
-                          {slotSet.size}w
+                          {cPeriods}w
                         </div>
                         <div className="text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
                           Tahap {cls.tahap}
@@ -1299,10 +1434,7 @@ export default function App() {
                 filteredTeachers.map((t) => {
                   const isSelected =
                     activeTab === 'jadual_guru' && selectedTeacherId === t.id;
-                  const tPeriods = getUniqueTeacherSessions(
-                    syncedScheduledItems,
-                    t.id
-                  ).reduce((acc, i) => acc + i.duration, 0);
+                  const tPeriods = teacherPeriodCountMap.get(t.id) ?? 0;
 
                   return (
                     <button
@@ -1588,6 +1720,137 @@ export default function App() {
                 );
                 setScheduledItems(synced);
                 setLastGeneratedAt(formatCurrentDateTime(new Date()));
+              }}
+              onImportAscData={(bundle: AscAppImportBundle) => {
+                const nextTeachers =
+                  bundle.teachers.length > 0 ? bundle.teachers : teachers;
+                const nextClasses =
+                  bundle.classes.length > 0 ? bundle.classes : classes;
+                const nextSubjects =
+                  bundle.subjects.length > 0 ? bundle.subjects : subjects;
+                const nextTahapConfigs =
+                  bundle.tahapConfigs.length > 0
+                    ? bundle.tahapConfigs
+                    : tahapConfigs;
+                const nextLessonCards =
+                  bundle.lessonCards.length > 0
+                    ? bundle.lessonCards
+                    : lessonCards;
+                const syncedImported = syncScheduledItemsWithInputs(
+                  bundle.scheduledItems,
+                  nextLessonCards,
+                  nextClasses,
+                  nextTahapConfigs
+                );
+
+                setTeachers(nextTeachers);
+                setClasses(nextClasses);
+                setSubjects(nextSubjects);
+                setTahapConfigs(nextTahapConfigs);
+                setLessonCards(nextLessonCards);
+                setScheduledItems(syncedImported);
+                if (nextClasses[0]) {
+                  setSelectedClassId(nextClasses[0].id);
+                }
+                if (nextTeachers[0]) {
+                  setSelectedTeacherId(nextTeachers[0].id);
+                }
+                setLastGeneratedAt(formatCurrentDateTime(new Date()));
+              }}
+              onClearAllDataForPemetaan={() => {
+                setTeachers([]);
+                setClasses([]);
+                setSubjects([]);
+                setLessonCards([]);
+                setScheduledItems([]);
+                setSelectedClassId('');
+                setSelectedTeacherId('');
+                try {
+                  localStorage.removeItem(STORAGE_KEY);
+                } catch {
+                  // Ignore storage errors
+                }
+              }}
+              onImportPemetaanData={(bundle: PemetaanMigratedBundle) => {
+                const nextSchoolName =
+                  bundle.school.schoolName ||
+                  bundle.school.schoolCode ||
+                  schoolName;
+                const nextGenAt = formatCurrentDateTime(new Date());
+                setSchoolName(nextSchoolName);
+                setTeachers(bundle.teachers);
+                setClasses(bundle.classes);
+                setSubjects(bundle.subjects);
+                setLessonCards(bundle.lessonCards);
+                setScheduledItems([]);
+                setSelectedClassId(bundle.classes[0]?.id || '');
+                setSelectedTeacherId(bundle.teachers[0]?.id || '');
+                setLessonCardClassFilter('ALL');
+                setTahapFilter('ALL');
+                setSearchQuery('');
+                setLastGeneratedAt(nextGenAt);
+              }}
+              onSaveAndCommitPemetaanData={async (
+                bundle: PemetaanMigratedBundle
+              ) => {
+                const nextSchoolName =
+                  bundle.school.schoolName ||
+                  bundle.school.schoolCode ||
+                  schoolName;
+                const nextGenAt = formatCurrentDateTime(new Date());
+
+                setSchoolName(nextSchoolName);
+                setTeachers(bundle.teachers);
+                setClasses(bundle.classes);
+                setSubjects(bundle.subjects);
+                setLessonCards(bundle.lessonCards);
+                setScheduledItems([]);
+                setSelectedClassId(bundle.classes[0]?.id || '');
+                setSelectedTeacherId(bundle.teachers[0]?.id || '');
+                setLessonCardClassFilter('ALL');
+                setTahapFilter('ALL');
+                setSearchQuery('');
+                setLastGeneratedAt(nextGenAt);
+
+                let savedLocally = false;
+                try {
+                  localStorage.setItem(
+                    STORAGE_KEY,
+                    JSON.stringify({
+                      schoolName: nextSchoolName,
+                      teachers: bundle.teachers,
+                      classes: bundle.classes,
+                      subjects: bundle.subjects,
+                      tahapConfigs,
+                      lessonCards: bundle.lessonCards,
+                      scheduledItems: [],
+                    })
+                  );
+                  savedLocally = true;
+                } catch {
+                  savedLocally = false;
+                }
+
+                const cloudAuthenticated = Boolean(auth.currentUser);
+                let savedToCloud = false;
+                if (cloudAuthenticated) {
+                  savedToCloud = await pushStateToCloud(workspaceId, {
+                    schoolName: nextSchoolName,
+                    teachers: bundle.teachers,
+                    classes: bundle.classes,
+                    subjects: bundle.subjects,
+                    tahapConfigs,
+                    lessonCards: bundle.lessonCards,
+                    scheduledItems: [],
+                    lastGeneratedAt: nextGenAt,
+                  });
+                }
+
+                return {
+                  savedLocally,
+                  savedToCloud,
+                  cloudAuthenticated,
+                };
               }}
               onAutoFixOverlaps={handleAutoFixOverlaps}
               onResetDefaults={handleResetDefaults}

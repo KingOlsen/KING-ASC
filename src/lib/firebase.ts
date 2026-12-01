@@ -157,12 +157,12 @@ export function sanitizeWorkspacePayload(
     lastGeneratedAt: safeLastGen || 'TERKINI',
     ownerId: safeOwnerId,
     isSharedWorkspace: Boolean(raw.isSharedWorkspace),
-    teachers: raw.teachers.slice(0, 100),
-    classes: raw.classes.slice(0, 50),
-    subjects: raw.subjects.slice(0, 50),
+    teachers: raw.teachers.slice(0, 200),
+    classes: raw.classes.slice(0, 100),
+    subjects: raw.subjects.slice(0, 100),
     tahapConfigs: raw.tahapConfigs.slice(0, 10),
-    lessonCards: raw.lessonCards.slice(0, 300),
-    scheduledItems: raw.scheduledItems.slice(0, 600),
+    lessonCards: raw.lessonCards.slice(0, 600),
+    scheduledItems: raw.scheduledItems.slice(0, 1500),
   });
 }
 
